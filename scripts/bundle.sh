@@ -1,6 +1,5 @@
 #!/bin/zsh
-# Builds Lyps.app for Apple Silicon and Intel. SKIP_ADAPTER=1 leaves out the now-playing bridge,
-# for testing the UI only.
+# Builds Lyps.app for Apple Silicon and Intel.
 set -euo pipefail
 cd "${0:A:h}/.."
 
@@ -16,13 +15,11 @@ cp Resources/Info.plist $APP/Contents/Info.plist
 cp Resources/AppIcon.icns $APP/Contents/Resources/AppIcon.icns
 cp LICENSE $APP/Contents/Resources/LICENSE
 
-if [[ -z ${SKIP_ADAPTER:-} ]]; then
-  scripts/build-adapter.sh
-  cp -R .build/adapter/out/MediaRemoteAdapter.framework $APP/Contents/Frameworks/
-  cp .build/adapter/src/bin/mediaremote-adapter.pl $APP/Contents/Resources/
-  cp .build/adapter/src/LICENSE $APP/Contents/Resources/mediaremote-adapter-LICENSE
-  codesign --force --sign - $APP/Contents/Frameworks/MediaRemoteAdapter.framework
-fi
+# The system's perl, which loads this, runs as arm64e on Apple Silicon.
+BRIDGE=$APP/Contents/Frameworks/PlayerBridge.dylib
+clang -fobjc-arc -Os -Wall -Werror -dynamiclib -framework Foundation -mmacosx-version-min=26.0 \
+  -arch arm64e -arch arm64 -arch x86_64 -o $BRIDGE Sources/Bridge/PlayerBridge.m
+codesign --force --sign - $BRIDGE
 
 # A free local signature, which Apple Silicon requires. Fine for this Mac; downloads aren't notarized.
 codesign --force --sign - $APP

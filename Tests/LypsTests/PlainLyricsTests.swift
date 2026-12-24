@@ -5,6 +5,8 @@ import Testing
 /// Serves canned LRCLIB answers, keyed by endpoint, so lookups run without the network.
 final class FakeLRCLIB: URLProtocol, @unchecked Sendable {
     nonisolated(unsafe) static var answers: [String: Any] = [:]
+    /// Endpoints that fail, as they do when LRCLIB is down.
+    nonisolated(unsafe) static var broken: Set<String> = []
 
     override class func canInit(with request: URLRequest) -> Bool { true }
     override class func canonicalRequest(for request: URLRequest) -> URLRequest { request }
@@ -13,7 +15,7 @@ final class FakeLRCLIB: URLProtocol, @unchecked Sendable {
     override func startLoading() {
         let endpoint = request.url?.lastPathComponent ?? ""
         let body = Self.answers[endpoint]
-        let status = body == nil ? 404 : 200
+        let status = Self.broken.contains(endpoint) ? 503 : body == nil ? 404 : 200
         let response = HTTPURLResponse(url: request.url!, statusCode: status, httpVersion: nil, headerFields: nil)!
         client?.urlProtocol(self, didReceive: response, cacheStoragePolicy: .notAllowed)
         client?.urlProtocol(self, didLoad: body.map { try! JSONSerialization.data(withJSONObject: $0) } ?? Data())
@@ -57,9 +59,68 @@ final class FakeLRCLIB: URLProtocol, @unchecked Sendable {
         #expect(found == Lyrics(plain: ["Only line"]))
     }
 
+    // "Can't reach LRCLIB" used to be shown, and remembered, as "No lyrics found".
+    @Test func aFailedLookupIsNotAMissingSong() async throws {
+        defer { FakeLRCLIB.broken = [] }
+        FakeLRCLIB.answers = [:]
+        FakeLRCLIB.broken = ["get", "search"]
+        await #expect(throws: LRCLIB.Failure.self) { try await LRCLIB(session: FakeLRCLIB.session()).lyrics(for: song) }
+
+        // Half an answer is enough if it has the lyrics, and not if it doesn't.
+        FakeLRCLIB.answers = ["get": record(synced: "[00:10.00]First line", plain: nil)]
+        FakeLRCLIB.broken = ["search"]
+        #expect(try await LRCLIB(session: FakeLRCLIB.session()).lyrics(for: song).synced.count == 1)
+        FakeLRCLIB.answers = [:]
+        await #expect(throws: LRCLIB.Failure.self) { try await LRCLIB(session: FakeLRCLIB.session()).lyrics(for: song) }
+
+        FakeLRCLIB.broken = []
+        FakeLRCLIB.answers = ["search": []]
+        #expect(try await LRCLIB(session: FakeLRCLIB.session()).lyrics(for: song).isEmpty)
+    }
+
     @Test func plainLinesDropBlanksAndTrim() {
         #expect(Lyrics.plainLines("  One \n\n\r\nTwo\n   \n") == ["One", "Two"])
         #expect(Lyrics.plainLines(nil).isEmpty)
+    }
+}
+
+@Suite struct WordsFromOtherSites {
+    @Test func theyCanBeShownButNeverPublished() async {
+        let borrowed = Lyrics(plain: ["Line"], source: "NetEase")
+        // Refused before anything is sent: the session has no network to reach.
+        await #expect(throws: LRCLIBPublisher.Failure.self) {
+            try await LRCLIBPublisher.publish(borrowed, for: Track(title: "Song", artist: "Artist", duration: 100), session: FakeLRCLIB.session())
+        }
+    }
+
+    @Test func resultsAreRankedWithoutCopies() {
+        let song = Track(title: "Song", artist: "Artist", duration: 200)
+        func match(_ artist: String, _ duration: Double, _ words: String, synced: Bool = true, source: String? = nil) -> LyricsMatch {
+            LyricsMatch(title: "Song", artist: artist, duration: duration,
+                        lyrics: synced ? Lyrics(synced: [LyricLine(time: 1, text: words)], source: source) : Lyrics(plain: [words], source: source))
+        }
+        let ranked = LyricsMatch.ranked([
+            match("Artist", 200, "words", synced: false), match("Someone Else", 260, "other"), match("Artist", 200, "words", source: "NetEase"),
+            match("Artist", 203, "words"), match("Artist", 200, "words"), match("ARTIST", 200.2, "words"),
+        ], for: song)
+        #expect(ranked.map(\.duration) == [200, 203, 200, 260, 200])
+        #expect(ranked.map(\.lyrics.source) == [nil, nil, "NetEase", nil, nil])
+        #expect(ranked.last?.lyrics.synced.isEmpty == true)
+    }
+
+    @Test func theCreditsNetEasePutsFirstAreDropped() {
+        let lyrics = OtherSources.lyrics(netEase: "[00:00.00] 作词 : Someone\n[00:01.00] 作曲 : Someone/Other\n[00:10.00]First line\n[00:12.00]Note: a line\n")
+        #expect(lyrics.synced.map(\.text) == ["First line", "Note: a line"])
+        #expect(lyrics.source == "NetEase")
+        #expect(OtherSources.lyrics(netEase: "[00:00.00] 作词 : Someone\n[00:05.00]纯音乐，请欣赏").isEmpty)
+        #expect(OtherSources.lyrics(netEase: "").isEmpty)
+    }
+
+    @Test func lyricsSavedBeforeSourcesExistedStillLoad() throws {
+        let old = #"{"synced":[{"time":1,"text":"x"}],"plain":["x"]}"#
+        let lyrics = try JSONDecoder().decode(Lyrics.self, from: Data(old.utf8))
+        #expect(lyrics.source == nil)
+        #expect(lyrics.plain == ["x"])
     }
 }
 

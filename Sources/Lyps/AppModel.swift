@@ -3,7 +3,8 @@ import CoreImage
 import os
 import SwiftUI
 
-/// Read with: log stream --predicate 'subsystem == "app.lyps.Lyps"'. Song names are hashed.
+/// Read with: /usr/bin/log show --last 1d --predicate 'subsystem == "app.lyps.Lyps"'. Song names are
+/// hashed. What explains a missing badge or a loud ad is logged at notice level, which macOS keeps.
 private let log = Logger(subsystem: "app.lyps.Lyps", category: "playback")
 
 @Observable
@@ -18,14 +19,11 @@ final class AppModel {
     @ObservationIgnored private lazy var adMuter = AdMuter(
         mute: { [weak self] in
             guard let self else { return }
-            self.settings.adMute.mute(
-                spotifyOnly: { fallback in
-                    self.spotifyMute.mute(failed: { [weak self] in
-                        // The ad may have ended while macOS was refusing.
-                        if self?.adStillMuted == true { fallback() }
-                    })
-                },
-                everything: SystemMute.mute)
+            switch self.settings.adMute {
+            case .off: break
+            case .system: SystemMute.mute()
+            case .app: self.spotifyMute.mute(failed: self.muteEverythingInstead)
+            }
         },
         unmute: { [weak self] in
             self?.spotifyMute.unmute()
@@ -39,10 +37,16 @@ final class AppModel {
     private(set) var plainLines: [String] = []
     /// True when the lyrics are the user's own: timed or edited on this Mac.
     private(set) var isMine = false
+    /// Where the words came from, if not LRCLIB or the user. Those can't be published.
+    private(set) var lyricsSource: String?
+    /// The last lookup couldn't reach LRCLIB; it's being tried again.
+    private(set) var isOffline = false
+
+    var canPublish: Bool { isMine && lyricsSource == nil }
 
     /// The lyrics as they play, with any timing nudge built into the times.
     var effectiveLyrics: Lyrics {
-        Lyrics(synced: lines.map { LyricLine(time: $0.time + timingOffset, text: $0.text) }, plain: plainLines)
+        Lyrics(synced: lines.map { LyricLine(time: $0.time + timingOffset, text: $0.text) }, plain: plainLines, source: lyricsSource)
     }
     /// Line being sung; -1 before the first line.
     private(set) var lineIndex = -1
@@ -61,15 +65,15 @@ final class AppModel {
     var isPlaying: Bool { state.isPlaying }
 
     /// nil follows the automatic rules; true or false is the user's own choice via the shortcut.
+    /// Hiding lasts for that song: the next one shows again.
     private var manual: Bool?
+    private var hiddenSong: Track?
     private var idleHidden = false
     private var noLyricsExpired = false
-    /// What the bridge reported. `state` is what Lyps acts on: the same, unless Telegram resumed a song silently.
-    private var reported = PlaybackState()
+    private var players = Players()
+    /// The chosen player's state, which is what Lyps acts on.
+    private var state = PlaybackState()
     private var silentState: PlaybackState?
-    private var state: PlaybackState { silentState ?? PlayerChoice.current(reported: reported, spotify: polledSpotify) }
-    /// What Spotify itself said it's playing, while ad muting asks it.
-    private var polledSpotify: PlaybackState?
     private var silentResume: SilentResume?
     private var audioWatch: Timer?
     /// When Telegram's audio was first seen after the voice, so a brief blip doesn't count.
@@ -80,17 +84,19 @@ final class AppModel {
     private var telegramArtwork: String?
     private var telegramPosition: TimeInterval = 0
     private var telegramRate: Double = 1
-    private var spotifyAd = SpotifyAdClock()
-    private var adEndCheck: DispatchWorkItem?
-    private var spotifyPoll: Timer?
+    /// The song as Telegram last reported it; nil once it reports anything else.
+    private var telegramReport: PlaybackState?
+    private var telegramSongLastPlayed: Date?
+    private var spotifyAds = SpotifyAds()
     private var lookup: Task<Void, Never>?
     private var lineTimer: DispatchWorkItem?
     private var hideTimer: DispatchWorkItem?
     private var nudgeLabelTimer: DispatchWorkItem?
-    /// Songs LRCLIB has no synced lyrics for, remembered until Lyps quits so a later version can be found.
-    private var unsynced: [Track: Lyrics] = [:]
+    /// Lyrics from other sources, forgotten when Lyps quits.
+    private var borrowed: [Track: Lyrics] = [:]
     private let timedByUser = LyricsCache.timedByUser
     private let lrclib = LRCLIB()
+    private let otherSources = OtherSources()
     private let cache = LyricsCache.standard
 
     private static let pauseLinger: TimeInterval = 6
@@ -98,17 +104,23 @@ final class AppModel {
 
     init(settings: Settings) {
         self.settings = settings
-        bridge.onMessage = { [weak self] message in
+        bridge.onPlayers = { [weak self] reported in
             guard let self else { return }
-            self.reported.apply(message)
-            self.followTelegramAfterVoice()
-            self.spotifyAd.observe(self.reported)
+            self.players.update(reported)
+            self.spotifyAds.report(self.players[.spotify])
             self.updateAdMute()
             self.refresh()
         }
         bridge.onHealthChange = { [weak self] healthy in self?.bridgeHealthy = healthy }
+        // Without deliverImmediately, macOS holds these back while Lyps isn't the active app.
+        DistributedNotificationCenter.default().addObserver(
+            self, selector: #selector(spotifyAnnounced), name: SpotifyAnnouncement.name, object: nil,
+            suspensionBehavior: .deliverImmediately)
+        NSWorkspace.shared.notificationCenter.addObserver(
+            self, selector: #selector(appQuit), name: NSWorkspace.didTerminateApplicationNotification, object: nil)
+        SystemMute.onOutputChange { [weak self] in self?.updateAdMute() }
+        askForAudioPermission()
         if settings.enabled { bridge.start() }
-        updateSpotifyPoll()
     }
 
     // MARK: Commands
@@ -116,6 +128,7 @@ final class AppModel {
     func toggleShown() {
         if isVisible {
             manual = false
+            hiddenSong = track
         } else {
             manual = settings.autoShow ? nil : true
             idleHidden = false
@@ -130,6 +143,12 @@ final class AppModel {
 
     /// Ignored unless the lyrics are on screen, so a stray keypress can't shift timing unseen.
     var canNudge: Bool { isVisible && status == .found }
+
+    /// From the Lyrics window, where the lyrics are in view even if the island is hidden.
+    func adjustTiming(by change: TimeInterval) {
+        guard status == .found else { return }
+        applyTimingOffset(TimingNudge.adjusted(timingOffset, by: change))
+    }
 
     func nudge(by change: TimeInterval) {
         guard canNudge else { return }
@@ -154,52 +173,42 @@ final class AppModel {
         DispatchQueue.main.asyncAfter(deadline: .now() + 1.5, execute: timer)
     }
 
-    private func updateSpotifyPoll() {
-        let wanted = settings.enabled && settings.adMute != .off
-        if wanted, spotifyPoll == nil {
-            spotifyPoll = Timer.scheduledTimer(withTimeInterval: 1, repeats: true) { [weak self] _ in
-                MainActor.assumeIsolated { self?.pollSpotify() }
-            }
-        } else if !wanted {
-            spotifyPoll?.invalidate()
-            spotifyPoll = nil
-        }
+    // MARK: Ads
+
+    @objc private func spotifyAnnounced(_ note: Notification) {
+        guard settings.enabled else { return }
+        spotifyAds.announce(SpotifyAnnouncement(note.userInfo))
+        updateAdMute()
+        refresh()
     }
 
-    private func pollSpotify() {
-        guard SpotifyScript.isRunning else {
-            // Spotify quit: any ad it was playing is over.
-            guard polledSpotify != nil || spotifyAd.endsAt != nil else { return }
-            polledSpotify = nil
-            spotifyAd.reset()
-            updateAdMute()
-            return refresh()
-        }
-        SpotifyScript.ask { [weak self] spotify in
-            guard let self, self.settings.enabled, self.settings.adMute != .off else { return }
-            self.polledSpotify = spotify
-            self.spotifyAd.observe(spotify)
-            self.updateAdMute()
-            self.refresh()
-        }
+    @objc private func appQuit(_ note: Notification) {
+        let app = note.userInfo?[NSWorkspace.applicationUserInfoKey] as? NSRunningApplication
+        guard let id = app?.bundleIdentifier, Source(bundleID: id) == .spotify else { return }
+        spotifyAds.announce(nil)
+        updateAdMute()
     }
 
     private func updateAdMute() {
-        adMuter.update(adPlaying: settings.adMute != .off && spotifyAd.adPlaying())
-        if adMuter.isMuted {
-            // Keeps the mute on whatever output is current, if it changed mid-ad.
-            if SystemMute.isActive { SystemMute.mute() }
-            spotifyMute.followDefaultOutput()
-        }
-        adEndCheck?.cancel()
-        guard let endsAt = spotifyAd.endsAt, endsAt > Date() else { return }
-        // Wakes when the ad should end, in case Spotify isn't the app macOS reports by then.
-        let check = DispatchWorkItem { [weak self] in self?.updateAdMute() }
-        adEndCheck = check
-        DispatchQueue.main.asyncAfter(deadline: .now() + endsAt.timeIntervalSinceNow + 0.1, execute: check)
+        let adPlaying = settings.enabled && settings.adMute != .off && spotifyAds.adPlaying
+        if adPlaying != adMuter.isMuted { log.notice("spotify: ad \(adPlaying ? "started" : "ended", privacy: .public)") }
+        adMuter.update(adPlaying: adPlaying)
+        guard adMuter.isMuted else { return }
+        // Keeps the mute on whatever output is current, if it changed mid-ad.
+        if SystemMute.isActive { SystemMute.mute() }
+        spotifyMute.followDefaultOutput(failed: muteEverythingInstead)
     }
 
-    private var adStillMuted: Bool { adMuter.isMuted }
+    /// Muting only Spotify didn't work. By now the ad may have ended.
+    private var muteEverythingInstead: @MainActor () -> Void {
+        { [weak self] in if self?.adMuter.isMuted == true { SystemMute.mute() } }
+    }
+
+    private func askForAudioPermission() {
+        guard AdMuteMode.needsPrompt(mode: settings.adMute, askedFor: settings.audioPermissionVersion, version: Updates.currentVersion) else { return }
+        settings.audioPermissionVersion = Updates.currentVersion
+        spotifyMute.requestPermission()
+    }
 
     /// Gives sound back now: on quit, and when ad muting is turned off.
     func releaseAdMute() {
@@ -208,112 +217,106 @@ final class AppModel {
 
     /// Settings changed: sources, the master switch, and so on.
     func settingsChanged() {
-        if settings.adMute == .off || !settings.enabled {
-            adMuter.release()
-            polledSpotify = nil
-        }
-        let prompts = AdMuteMode.prompts(from: lastAdMute, to: settings.adMute)
-        if prompts.audioCapture { spotifyMute.requestPermission() }
-        if prompts.automation { SpotifyScript.requestPermission() }
-        if settings.adMute != lastAdMute {
+        if settings.adMute != lastAdMute || !settings.enabled {
             // Switching modes mid-ad moves the mute over to the new mode now.
             adMuter.release()
-            updateAdMute()
+            lastAdMute = settings.adMute
+            askForAudioPermission()
         }
-        lastAdMute = settings.adMute
-        updateSpotifyPoll()
         if settings.enabled {
             bridge.start()
         } else {
             bridge.stop()
-            reported = PlaybackState()
+            players = Players()
+            spotifyAds = SpotifyAds()
             endSilentResume()
         }
+        updateAdMute()
         refresh()
     }
 
     // MARK: Playback
 
     private func refresh() {
-        log.debug("update app=\(self.state.bundleID, privacy: .public) title=\(self.state.title, privacy: .private(mask: .hash)) titleEmpty=\(self.state.title.isEmpty, privacy: .public) playing=\(self.state.isPlaying, privacy: .public) position=\(self.state.position(), privacy: .public) duration=\(self.state.duration, privacy: .public)")
-        if AdDetector.isSpotifyAd(state) {
-            log.debug("ignored: Spotify ad")
-            return clearTrack()
-        }
-        guard settings.enabled, let source = Source(bundleID: state.bundleID), settings.allows(source) else {
-            log.debug("ignored: off, unknown app or source disabled")
-            clearTrack()
-            return
-        }
-
-        var song = Track(title: state.title, artist: state.artist, album: state.album, duration: state.duration)
-        var artworkData = state.artworkBase64
-        if source == .telegram {
-            if let resumed = TelegramResume.song(title: state.title, position: state.position(), remembered: telegramSong, pausedAt: telegramPosition) {
-                song = resumed
-                log.info("telegram: no title, continuing remembered song \(resumed.title, privacy: .private(mask: .hash))")
-                // What's reported now may still be the voice sender's picture.
-                artworkData = telegramArtwork
-            } else if Privacy.isSafeTelegramLookup(title: state.title, artist: state.artist) {
-                telegramSong = song
-                telegramArtwork = artworkData
-                telegramPosition = state.position()
-                if state.isPlaying { telegramRate = state.rate }
-            } else {
-                if state.isPlaying, silentResume == nil, let telegramSong {
-                    // A voice message just paused this song. Telegram may resume it without saying so.
-                    silentResume = SilentResume(song: telegramSong, artwork: telegramArtwork, rate: telegramRate, pausedAt: telegramPosition)
-                    log.info("telegram: voice paused the song at \(self.telegramPosition, privacy: .public)s; watching for it to resume")
-                }
-                log.info("telegram: refused (voice message, or no title that isn't a resume) remembered=\(self.telegramSong != nil, privacy: .public) pausedAt=\(self.telegramPosition, privacy: .public)")
-                clearTrack()
-                return
-            }
-        }
-        guard !song.title.isEmpty else {
-            log.debug("ignored: no title")
-            clearTrack()
-            return
-        }
+        guard settings.enabled else { return clearTrack() }
+        followTelegramAfterVoice()
+        var songs: [Source: PlaybackState] = [:]
+        if settings.spotify { songs[.spotify] = spotifySong() }
+        if settings.telegram { songs[.telegram] = telegramSongNow() }
+        guard let (source, chosen) = players.choose(from: songs) else { return clearTrack() }
+        state = chosen
+        let song = state.track
 
         if track?.title != song.title || track?.artist != song.artist {
-            // macOS reports the last player, paused, whenever another stops, so wait until it plays.
-            guard state.isPlaying else {
-                log.debug("ignored: new song isn't playing")
-                clearTrack()
-                return
-            }
-            log.info("new song \(song.title, privacy: .private(mask: .hash)) from \(source.rawValue, privacy: .public)")
+            // A song picked while paused isn't playing yet, so there's nothing to show.
+            guard state.isPlaying else { return clearTrack() }
+            log.notice("new song \(song.title, privacy: .private(mask: .hash)) from \(source.rawValue, privacy: .public)")
+            if manual == false, hiddenSong?.title != song.title || hiddenSong?.artist != song.artist { manual = nil }
+            begin(song)
+        } else if track?.duration == 0, song.duration > 0 {
+            // Players can name a song before they know its length, which picks the right version.
             begin(song)
         } else if song.duration > 0 {
             track?.duration = song.duration
         }
 
-        updateArtwork(artworkData)
+        updateArtwork(state.artworkBase64)
         syncLine()
         updateIdleTimer()
         updateVisibility()
     }
 
+    private func spotifySong() -> PlaybackState? {
+        guard let reported = players[.spotify], !spotifyAds.isAd, !reported.title.isEmpty else { return nil }
+        return reported
+    }
+
+    /// What Telegram is playing if it's a song; nil for a voice message or nothing.
+    private func telegramSongNow() -> PlaybackState? {
+        if let silentState { return silentState }
+        if let last = telegramReport, last.isPlaying {
+            telegramSongLastPlayed = Date()
+            telegramPosition = last.position()
+        }
+        telegramReport = nil
+        guard let reported = players[.telegram] else { return nil }
+
+        if Privacy.isVoiceMessage(title: reported.title, artist: reported.artist) {
+            if reported.isPlaying, silentResume == nil, let telegramSong,
+               TelegramResume.voiceInterrupted(songLastPlayed: telegramSongLastPlayed) {
+                // Telegram may resume the song without saying so.
+                silentResume = SilentResume(song: telegramSong, artwork: telegramArtwork, rate: telegramRate, pausedAt: telegramPosition)
+                log.notice("telegram: voice paused the song at \(self.telegramPosition, privacy: .public)s; watching for it to resume")
+            }
+            return nil
+        }
+        if let resumed = TelegramResume.song(title: reported.title, position: reported.position(), remembered: telegramSong, pausedAt: telegramPosition) {
+            // What's reported now may still be the voice sender's picture.
+            return reported.showing(resumed, artwork: telegramArtwork)
+        }
+        guard !reported.title.isEmpty else { return nil }
+        telegramSong = reported.track
+        telegramArtwork = reported.artworkBase64
+        telegramPosition = reported.position()
+        telegramReport = reported
+        if reported.isPlaying { telegramRate = reported.rate }
+        return reported
+    }
+
     // MARK: Telegram resuming silently after a voice message
 
-    /// Decides, on each bridge update, whether Telegram's audio is the only sign of the song.
+    /// Decides, on each update, whether Telegram's audio is the only sign of the song.
     private func followTelegramAfterVoice() {
-        guard var resume = silentResume, settings.enabled else { return endSilentResume() }
-        if TelegramResume.anotherPlayerTookOver(reported) {
-            log.info("telegram: another player started; silent resume no longer needed")
-            return endSilentResume()
-        }
-        let telegram = Source(bundleID: reported.bundleID) == .telegram
-        let realSong = telegram && !reported.title.isEmpty
-            && Privacy.isSafeTelegramLookup(title: reported.title, artist: reported.artist)
-        let resumedWithoutTitle = telegram && TelegramResume.song(
+        guard var resume = silentResume, settings.telegram else { return endSilentResume() }
+        let reported = players[.telegram] ?? PlaybackState()
+        let voice = Privacy.isVoiceMessage(title: reported.title, artist: reported.artist)
+        let resumedWithoutTitle = TelegramResume.song(
             title: reported.title, position: reported.position(), remembered: telegramSong, pausedAt: telegramPosition) != nil
-        if (realSong && reported.isPlaying) || resumedWithoutTitle {
+        if (!voice && !reported.title.isEmpty && reported.isPlaying) || resumedWithoutTitle {
             log.info("telegram: reporting a song again; silent resume no longer needed")
             return endSilentResume()
         }
-        if telegram, reported.isPlaying {
+        if voice, reported.isPlaying {
             // A voice message is playing, which is Telegram audio too. The song stays paused.
             if resume.isPlaying {
                 resume.pause(at: Date())
@@ -325,7 +328,7 @@ final class AppModel {
             return
         }
         // A finished voice reported with a position longer than itself is showing the song's position.
-        if telegram, !resume.isPlaying, reported.duration > 0, reported.position() > reported.duration + 1 {
+        if voice, !resume.isPlaying, reported.duration > 0, reported.position() > reported.duration + 1 {
             resume.correct(pausedAt: reported.position())
             silentResume = resume
             telegramPosition = resume.position
@@ -360,7 +363,7 @@ final class AppModel {
         guard var resume = silentResume else { return stopAudioWatch() }
         let now = Date()
         let silentFor = audioOffSince.map { now.timeIntervalSince($0) } ?? 0
-        guard TelegramAudio.isRunning, silentFor < TelegramResume.giveUpAfter else {
+        guard TelegramAudio.isRunning, silentFor < resume.patience else {
             log.info("telegram: quit, or silent too long; silent resume no longer needed")
             endSilentResume()
             return refresh()
@@ -373,7 +376,7 @@ final class AppModel {
             // Needs a full second of sound, so a voice message's tail isn't taken for the song.
             if !resume.isPlaying, now.timeIntervalSince(since) >= 1 {
                 resume.play(since: since)
-                log.info("telegram: song resumed silently at \(resume.position, privacy: .public)s")
+                log.notice("telegram: song resumed silently at \(resume.position, privacy: .public)s")
             }
         } else {
             audioOnSince = nil
@@ -402,6 +405,9 @@ final class AppModel {
         hideTimer?.cancel()
         track = nil
         lines = []
+        plainLines = []
+        isMine = false
+        lyricsSource = nil
         lineIndex = -1
         updateVisibility()
     }
@@ -411,6 +417,8 @@ final class AppModel {
         lines = []
         plainLines = []
         isMine = false
+        lyricsSource = nil
+        isOffline = false
         lineIndex = -1
         status = .loading
         timingOffset = settings.timingOffset(for: newTrack)
@@ -422,53 +430,31 @@ final class AppModel {
         lookup?.cancel()
         lookup = Task { [weak self] in
             guard let self else { return }
-            let (found, mine) = await self.lyrics(for: newTrack)
-            guard !Task.isCancelled, self.track?.title == newTrack.title, self.track?.artist == newTrack.artist else { return }
-            self.lines = found.synced
-            self.plainLines = found.plain
-            self.isMine = mine
-            self.status = !found.synced.isEmpty ? .found : !found.plain.isEmpty ? .plain : .unavailable
-            log.info("lyrics: \(found.synced.count, privacy: .public) synced, \(found.plain.count, privacy: .public) plain lines for \(newTrack.title, privacy: .private(mask: .hash))")
-            self.syncLine()
-            self.updateIdleTimer()
-            self.updateVisibility()
-        }
-    }
-
-    private func lyrics(for track: Track) async -> (Lyrics, mine: Bool) {
-        if let mine = timedByUser.load(track) { return (mine, true) }
-        if let cached = cache.load(track) { return (cached, false) }
-        if let known = unsynced[track] { return (known, false) }
-        do {
-            let found = try await lrclib.lyrics(for: track)
-            if found.synced.isEmpty {
-                unsynced[track] = found
-            } else {
-                try? cache.save(found, for: track)
+            var wait = 2.0
+            while !Task.isCancelled {
+                do {
+                    let (found, mine) = try await self.lyrics(for: newTrack)
+                    guard !Task.isCancelled else { return }
+                    log.notice("lyrics: \(found.synced.count, privacy: .public) synced, \(found.plain.count, privacy: .public) plain lines from \(mine ? "you" : found.source ?? "LRCLIB", privacy: .public) for \(newTrack.title, privacy: .private(mask: .hash))")
+                    return self.show(found, mine: mine)
+                } catch {
+                    guard !Task.isCancelled else { return }
+                    // Not the same as having no lyrics, so it keeps trying for as long as the song is on.
+                    log.error("lyrics: lookup failed, trying again in \(wait, privacy: .public)s: \(error.localizedDescription, privacy: .public)")
+                    self.isOffline = true
+                    try? await Task.sleep(for: .seconds(wait))
+                    wait = min(wait * 2, 30)
+                }
             }
-            return (found, false)
-        } catch {
-            // Not remembered, so the song is tried again next time.
-            return (Lyrics(), false)
         }
     }
 
-    /// Keeps lyrics the user timed by hand.
-    func saveTiming(_ session: TimingSession) throws {
-        try saveLyrics(Lyrics(synced: session.result, plain: session.lines), for: session.track)
-    }
-
-    /// Keeps the user's own version of a song's lyrics, and shows it now if that song is playing.
-    /// Its times are what plays, so any old nudge is cleared rather than applied twice.
-    func saveLyrics(_ lyrics: Lyrics, for song: Track) throws {
-        try timedByUser.save(lyrics, for: song)
-        unsynced[song] = nil
-        settings.setTimingOffset(0, for: song)
-        guard track?.title == song.title, track?.artist == song.artist else { return }
-        timingOffset = 0
+    private func show(_ lyrics: Lyrics, mine: Bool) {
         lines = lyrics.synced
         plainLines = lyrics.plain
-        isMine = true
+        isMine = mine
+        lyricsSource = lyrics.source
+        isOffline = false
         status = !lyrics.synced.isEmpty ? .found : !lyrics.plain.isEmpty ? .plain : .unavailable
         noLyricsExpired = false
         lineIndex = -1
@@ -477,11 +463,86 @@ final class AppModel {
         updateVisibility()
     }
 
-    /// Drops the user's own version of the playing song and looks its lyrics up again.
-    func useLRCLIBVersion() throws {
+    private func lyrics(for track: Track) async throws -> (Lyrics, mine: Bool) {
+        if let mine = timedByUser.load(track) { return (mine, true) }
+        if let picked = borrowed[track] { return (picked, false) }
+        if let cached = cache.load(track) { return (cached, false) }
+        let found = try await lrclib.lyrics(for: track)
+        if !found.synced.isEmpty {
+            try? cache.save(found, for: track)
+        } else if settings.otherSources, let other = try? await otherSources.best(for: track),
+                  found.isEmpty || !other.synced.isEmpty {
+            borrowed[track] = other
+            return (other, false)
+        }
+        return (found, false)
+    }
+
+    // MARK: Finding lyrics by hand
+
+    /// Searches LRCLIB and the other sources, and reports what's found so far as each one answers:
+    /// a slow site must not hold up the others. Throws if one failed and the rest found nothing.
+    func findLyrics(title: String, artist: String, found: ([LyricsMatch]) -> Void) async throws {
+        let wanted = Track(title: title, artist: artist, duration: track?.duration ?? 0)
+        var matches: [LyricsMatch] = []
+        var failure: Error?
+        await withTaskGroup(of: Result<[LyricsMatch], Error>.self) { [lrclib, otherSources] group in
+            group.addTask { await Result.of { try await lrclib.matches(title: title, artist: artist) } }
+            group.addTask { await Result.of { try await otherSources.search(title: title, artist: artist) } }
+            for await result in group {
+                switch result {
+                case .success(let more):
+                    matches = LyricsMatch.ranked(matches + more, for: wanted)
+                    if !matches.isEmpty { found(matches) }
+                case .failure(let error): failure = error
+                }
+            }
+        }
+        if matches.isEmpty, let failure { throw failure }
+        found(matches)
+    }
+
+    /// Shows the lyrics the user picked. LRCLIB's are open, so they're cached; others last until Lyps quits.
+    func use(_ match: LyricsMatch, for song: Track) throws {
+        try timedByUser.remove(song)
+        if match.lyrics.source == nil {
+            borrowed[song] = nil
+            try cache.save(match.lyrics, for: song)
+        } else {
+            borrowed[song] = match.lyrics
+        }
+        settings.setTimingOffset(0, for: song)
+        guard isPlaying(song) else { return }
+        lookup?.cancel()
+        timingOffset = 0
+        show(match.lyrics, mine: false)
+    }
+
+    private func isPlaying(_ song: Track) -> Bool { track?.title == song.title && track?.artist == song.artist }
+
+    /// Keeps lyrics the user timed by hand.
+    func saveTiming(_ session: TimingSession) throws {
+        try saveLyrics(Lyrics(synced: session.result, plain: session.lines, source: session.source), for: session.track)
+    }
+
+    /// Keeps the user's own version of a song's lyrics, and shows it now if that song is playing.
+    /// Its times are what plays, so any old nudge is cleared rather than applied twice.
+    func saveLyrics(_ lyrics: Lyrics, for song: Track) throws {
+        try timedByUser.save(lyrics, for: song)
+        settings.setTimingOffset(0, for: song)
+        guard isPlaying(song) else { return }
+        lookup?.cancel()
+        timingOffset = 0
+        show(lyrics, mine: true)
+    }
+
+    /// Drops the user's own version of the playing song and anything they picked for it, and looks
+    /// its lyrics up again.
+    func startOver() throws {
         guard let track else { return }
         try timedByUser.remove(track)
-        unsynced[track] = nil
+        try cache.remove(track)
+        borrowed[track] = nil
         begin(track)
     }
 
@@ -525,7 +586,7 @@ final class AppModel {
         let wanted = settings.enabled && track != nil && (manual ?? automatic)
         guard wanted != isVisible else { return }
         isVisible = wanted
-        log.info("island \(wanted ? "shown" : "hidden", privacy: .public) track=\(self.track != nil, privacy: .public) manual=\(String(describing: self.manual), privacy: .public) idle=\(self.idleHidden, privacy: .public) noLyricsExpired=\(self.noLyricsExpired, privacy: .public)")
+        log.notice("island \(wanted ? "shown" : "hidden", privacy: .public) track=\(self.track != nil, privacy: .public) manual=\(String(describing: self.manual), privacy: .public) idle=\(self.idleHidden, privacy: .public) noLyricsExpired=\(self.noLyricsExpired, privacy: .public)")
         onVisibilityChange(wanted)
     }
 

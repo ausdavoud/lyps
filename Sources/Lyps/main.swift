@@ -12,7 +12,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private var lyricsWindow: NSWindow?
     private var availableUpdate: Updates.Release?
     private var updateTimer: Timer?
-    private var shortcutFailures: Set<String> = []
     private var recordingShortcut = false
 
     func applicationDidFinishLaunching(_ notification: Notification) {
@@ -24,6 +23,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             self.registerShortcuts()
             self.scheduleUpdateChecks()
         }
+        NSApp.mainMenu = makeMainMenu()
         _ = panel
         model.onOpenLyrics = { [weak self] in self?.openLyrics() }
         registerShortcuts()
@@ -57,10 +57,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         if !hotkeys.register(id: 4, settings.lyricsLaterShortcut, action: { [weak self] in self?.model.nudge(by: TimingNudge.step) }) {
             failures.insert("later")
         }
-        if failures != shortcutFailures {
-            shortcutFailures = failures
-            refreshSettingsWindow()
-        }
+        if failures != settings.shortcutFailures { settings.shortcutFailures = failures }
     }
 
     private func setRecording(_ recording: Bool) {
@@ -73,6 +70,23 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     }
 
     // MARK: Menu
+
+    /// Never seen, as Lyps has no Dock icon, but its windows get ⌘V, ⌘Z, ⌘W and the like from here.
+    private func makeMainMenu() -> NSMenu {
+        let bar = NSMenu()
+        func add(_ title: String, _ items: [(title: String, action: Selector, key: String)]) {
+            let menu = NSMenu(title: title)
+            for item in items { menu.addItem(withTitle: item.title, action: item.action, keyEquivalent: item.key) }
+            bar.addItem(withTitle: title, action: nil, keyEquivalent: "").submenu = menu
+        }
+        add("Lyps", [("Settings…", #selector(openSettings), ","), ("Quit Lyps", #selector(NSApplication.terminate(_:)), "q")])
+        add("File", [("Close", #selector(NSWindow.performClose(_:)), "w")])
+        add("Edit", [("Undo", Selector(("undo:")), "z"), ("Redo", Selector(("redo:")), "Z"),
+                     ("Cut", #selector(NSText.cut(_:)), "x"), ("Copy", #selector(NSText.copy(_:)), "c"),
+                     ("Paste", #selector(NSText.paste(_:)), "v"), ("Select All", #selector(NSText.selectAll(_:)), "a")])
+        add("Window", [("Minimize", #selector(NSWindow.performMiniaturize(_:)), "m")])
+        return bar
+    }
 
     func menuNeedsUpdate(_ menu: NSMenu) {
         menu.removeAllItems()
@@ -130,11 +144,16 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
     @objc private func openLyrics() {
         if lyricsWindow == nil {
-            let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 540, height: 580),
-                                  styleMask: [.titled, .closable, .resizable], backing: .buffered, defer: false)
+            let host = NSHostingController(rootView: LyricsWindowView(model: model))
+            host.sceneBridgingOptions = .toolbars
+            let window = NSWindow(contentViewController: host)
             window.title = "Lyrics"
+            window.styleMask = [.titled, .closable, .miniaturizable, .resizable, .fullSizeContentView]
+            window.titlebarAppearsTransparent = true
+            window.titleVisibility = .hidden
+            window.appearance = NSAppearance(named: .darkAqua) // over the artwork's colors, like the island
             window.isReleasedWhenClosed = false
-            window.contentView = NSHostingView(rootView: LyricsWindowView(model: model))
+            window.setContentSize(NSSize(width: 560, height: 640))
             window.center()
             lyricsWindow = window
         }
@@ -197,23 +216,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
     @objc private func openSettings() {
         if settingsWindow == nil {
-            let window = NSWindow(contentRect: .zero, styleMask: [.titled, .closable], backing: .buffered, defer: false)
-            window.title = "Lyps Settings"
-            window.isReleasedWhenClosed = false
-            settingsWindow = window
-            refreshSettingsWindow()
-            window.center()
+            settingsWindow = makeSettingsWindow(
+                settings: settings,
+                checkForUpdates: { [weak self] in self?.checkForUpdatesNow() },
+                setRecording: { [weak self] in self?.setRecording($0) })
+            settingsWindow?.center()
         }
         NSApp.activate()
         settingsWindow?.makeKeyAndOrderFront(nil)
-    }
-
-    private func refreshSettingsWindow() {
-        settingsWindow?.contentView = NSHostingView(rootView: SettingsView(
-            settings: settings,
-            setRecording: { [weak self] in self?.setRecording($0) },
-            shortcutFailures: shortcutFailures
-        ))
     }
 }
 

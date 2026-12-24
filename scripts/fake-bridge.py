@@ -25,8 +25,8 @@ def artwork():
     return base64.b64encode(png).decode()
 
 
-def emit(payload):
-    print(json.dumps(dict(type="data", diff=False, payload=payload)), flush=True)
+def emit(player):
+    print(json.dumps(dict(players=[player] if player else [])), flush=True)
 
 
 def send(elapsed, playing=True, title="Blinding Lights", artist="The Weeknd", album="After Hours",
@@ -35,7 +35,7 @@ def send(elapsed, playing=True, title="Blinding Lights", artist="The Weeknd", al
                    durationMicros=duration * 1e6, elapsedTimeMicros=elapsed * 1e6,
                    timestampEpochMicros=time.time() * 1e6, playbackRate=1.0 if playing else 0.0)
     if art:
-        payload.update(artworkData=artwork(), artworkMimeType="image/png")
+        payload.update(artworkData=artwork())
     emit(payload)
 
 

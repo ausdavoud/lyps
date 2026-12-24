@@ -33,27 +33,43 @@ import Testing
 }
 
 @Suite struct TitleCleaning {
-    @Test func telegramFileWithNoise() {
-        let result = TitleCleaner.clean(title: "Some Artist - Some Song (Official Audio).mp3", artist: "")
-        #expect(result.title == "Some Song")
-        #expect(result.artist == "Some Artist")
+    private func likeliest(_ title: String, _ artist: String = "") -> [String] {
+        let name = TitleCleaner.readings(title: title, artist: artist)[0]
+        return [name.title, name.artist]
     }
 
-
-    @Test func untaggedTelegramFile() {
-        let result = TitleCleaner.clean(title: "Daft_Punk - One_More_Time.mp3", artist: "")
-        #expect(result.title == "One More Time")
-        #expect(result.artist == "Daft Punk")
+    @Test func untaggedTelegramFiles() {
+        #expect(likeliest("Some Artist - Some Song (Official Audio).mp3") == ["Some Song", "Some Artist"])
+        #expect(likeliest("Daft_Punk - One_More_Time.mp3") == ["One More Time", "Daft Punk"])
+        #expect(likeliest("شجریان - مرغ سحر [Official Audio]") == ["مرغ سحر", "شجریان"])
+        #expect(likeliest("01. Some Artist - Some Song.flac") == ["Some Song", "Some Artist"])
     }
 
-    @Test func leavesMeaningfulBracketsAlone() {
-        #expect(TitleCleaner.clean(title: "Song (Acoustic)", artist: "A").title == "Song (Acoustic)")
+    @Test func eitherOrderOfArtistAndSongIsTried() {
+        let readings = TitleCleaner.readings(title: "Jojo - Winona Oak", artist: "")
+        #expect(readings.map(\.title) == ["Winona Oak", "Jojo"])
+        #expect(readings.map(\.artist) == ["Jojo", "Winona Oak"])
+        // A tagged artist settles which is which.
+        #expect(likeliest("Jojo - Winona Oak", "Winona Oak") == ["Jojo", "Winona Oak"])
+        #expect(likeliest("Winona Oak - Jojo", "Winona Oak") == ["Jojo", "Winona Oak"])
     }
 
-    @Test func nonLatinTitles() {
-        let result = TitleCleaner.clean(title: "شجریان - مرغ سحر [Official Audio]", artist: "")
-        #expect(result.title == "مرغ سحر")
-        #expect(result.artist == "شجریان")
+    // This was read as the song "Remastered 2011" by "Song".
+    @Test func spotifysVersionNotesAreNotTheSong() {
+        #expect(likeliest("Here Comes The Sun - Remastered 2009", "The Beatles") == ["Here Comes The Sun", "The Beatles"])
+    }
+
+    @Test func channelSignaturesAreDropped() {
+        #expect(likeliest("Some Song | @some_channel", "Some Artist") == ["Some Song", "Some Artist"])
+        #expect(likeliest("Some Song", "t.me/some_channel Some Artist") == ["Some Song", "Some Artist"])
+        // Nothing else to go by, so it stays.
+        #expect(likeliest("Some Song", "@some_channel") == ["Some Song", "@some_channel"])
+    }
+
+    @Test func leavesMeaningfulBracketsAndNumbersAlone() {
+        #expect(likeliest("Song (Acoustic)", "A") == ["Song (Acoustic)", "A"])
+        #expect(likeliest("99 Problems", "Jay-Z") == ["99 Problems", "Jay-Z"])
+        #expect(likeliest("22", "Taylor Swift") == ["22", "Taylor Swift"])
     }
 }
 
@@ -63,20 +79,23 @@ import Testing
         ("yesterday at 2:02 PM", "You"),
         ("12 March 2026 at 10:00", "Ali"),
         ("امروز، ساعت ۱۴:۰۲", "سارا"),
+        ("aujourd’hui à 14 h 02", "Sara"),
+        ("Sara", "Voice Message"), // Telegram for macOS puts the sender in the title
+        ("Ali", "Video message"),
+        ("Voice message", ""), ("Video message", ""), ("Audio", ""),
     ])
     func refusesVoiceMessages(title: String, artist: String) {
-        #expect(!Privacy.isSafeTelegramLookup(title: title, artist: artist))
+        #expect(Privacy.isVoiceMessage(title: title, artist: artist))
     }
 
-    @Test(arguments: ["Voice message", "Video message", "Audio"])
-    func refusesGenericLabels(title: String) {
-        #expect(!Privacy.isSafeTelegramLookup(title: title, artist: ""))
-    }
-
-    @Test func allowsSongs() {
-        #expect(Privacy.isSafeTelegramLookup(title: "Blinding Lights", artist: "The Weeknd"))
-        #expect(Privacy.isSafeTelegramLookup(title: "track01.mp3", artist: ""))
-        #expect(Privacy.isSafeTelegramLookup(title: "Daft Punk - One More Time", artist: ""))
+    // Songs without a performer tag, common on Telegram, used to be taken for voice messages.
+    @Test(arguments: [
+        ("Blinding Lights", "The Weeknd"), ("Blinding Lights", ""), ("مرغ سحر", ""),
+        ("track01.mp3", ""), ("Daft Punk - One More Time", ""), ("12:51", "The Strokes"),
+        ("recording 2026-03-12 14.02.mp3", "Me"),
+    ])
+    func allowsSongs(title: String, artist: String) {
+        #expect(!Privacy.isVoiceMessage(title: title, artist: artist))
     }
 }
 
@@ -96,8 +115,8 @@ import Testing
     private let track = Track(title: "Blinding Lights", artist: "The Weeknd", duration: 200)
 
     @Test func picksClosestDuration() {
-        let best = Matching.best([record("Blinding Lights", "A", 204), record("Blinding Lights", "B", 201)], track: track)
-        #expect(best?.artistName == "B")
+        let best = Matching.best([record("Blinding Lights", "The Weeknd", 204), record("Blinding Lights", "Weeknd", 201)], track: track)
+        #expect(best?.artistName == "Weeknd")
     }
 
     @Test func rejectsWrongSongsAndUnsynced() {
@@ -114,6 +133,29 @@ import Testing
         #expect(Matching.best([record("Blinding Lights")], track: unknown) != nil)
     }
 
+    @Test func theRightArtistBeatsACloserLength() {
+        let best = Matching.best([record("Blinding Lights", "Karaoke Band", 200), record("Blinding Lights", "The Weeknd", 203)], track: track)
+        #expect(best?.artistName == "The Weeknd")
+    }
+
+    // The artist used to be ignored whenever the length was known, so any namesake would do.
+    @Test func aNamesakeBySomeoneElseIsRefused() {
+        #expect(Matching.best([record("Blinding Lights", "Someone Else", 204)], track: track) == nil)
+        #expect(Matching.best([record("Blinding Lights", "ویکند", 201)], track: track) != nil) // same song, other script
+        #expect(Matching.best([record("Lights", "Someone Else", 200)], track: track) == nil)
+    }
+
+    @Test func versionNotesDoNotHideTheSong() {
+        let sun = Track(title: "Here Comes The Sun - Remastered 2009", artist: "The Beatles", duration: 185)
+        #expect(Matching.best([record("Here Comes the Sun", "The Beatles", 186)], track: sun) != nil)
+    }
+
+    @Test func untaggedFilesMatchWhicheverWayRoundTheyAreNamed() {
+        for title in ["The Weeknd - Blinding Lights.mp3", "Blinding Lights - The Weeknd"] {
+            #expect(Matching.best([record("Blinding Lights")], track: Track(title: title, artist: "", duration: 200)) != nil)
+        }
+    }
+
     @Test func nonLatinTitleMatches() {
         let persian = Track(title: "مرغ سحر", artist: "شجریان", duration: 200)
         #expect(Matching.best([record("مرغ سحر", "شجریان")], track: persian) != nil)
@@ -121,35 +163,13 @@ import Testing
 }
 
 @Suite struct Playback {
-    private func message(_ payload: [String: Any], diff: Bool = false) -> [String: Any] {
-        ["type": "data", "diff": diff, "payload": payload]
-    }
-
-    @Test func diffsMergeAndNullRemoves() {
-        var state = PlaybackState()
-        state.apply(message(["title": "A", "artist": "B", "playing": true]))
-        state.apply(message(["title": "C", "artist": NSNull()], diff: true))
-        #expect(state.title == "C")
-        #expect(state.artist == "")
-        #expect(state.isPlaying)
-    }
-
-    @Test func fullUpdateReplacesEverything() {
-        var state = PlaybackState()
-        state.apply(message(["title": "A", "artist": "B"]))
-        state.apply(message(["title": "C"]))
-        #expect(state.artist == "")
-    }
-
     @Test func positionProjectsForwardOnlyWhilePlaying() {
         let now = Date()
-        let stamp = (now.timeIntervalSince1970 - 10) * 1_000_000
-        var state = PlaybackState()
-        state.apply(message(["playing": true, "elapsedTimeMicros": 5_000_000.0, "timestampEpochMicros": stamp, "playbackRate": 1.0]))
-        #expect(abs(state.position(at: now) - 15) < 0.01)
-
-        state.apply(message(["playing": false], diff: true))
-        #expect(abs(state.position(at: now) - 5) < 0.01)
+        var fields: [String: Any] = ["playing": true, "elapsedTimeMicros": 5_000_000.0, "playbackRate": 1.0,
+                                     "timestampEpochMicros": (now.timeIntervalSince1970 - 10) * 1_000_000]
+        #expect(abs(PlaybackState(fields).position(at: now) - 15) < 0.01)
+        fields["playing"] = false
+        #expect(abs(PlaybackState(fields).position(at: now) - 5) < 0.01)
     }
 
     @Test func onlySpotifyAndTelegramAreSources() {
@@ -213,22 +233,16 @@ import Testing
         #expect(TelegramResume.song(title: "", position: 0.3, remembered: song, pausedAt: 2.0) == nil)
     }
 
-    @Test func anotherPlayerStartingEndsTheSilentResume() {
-        func reported(_ payload: [String: Any]) -> PlaybackState {
-            var state = PlaybackState()
-            state.apply(["type": "data", "diff": false, "payload": payload])
-            return state
-        }
-        #expect(TelegramResume.anotherPlayerTookOver(reported(["bundleIdentifier": "com.spotify.client", "playing": true])))
-        // A paused app, which macOS falls back to when Telegram stops reporting, isn't taking over.
-        #expect(!TelegramResume.anotherPlayerTookOver(reported(["bundleIdentifier": "org.chromium.Chromium", "playing": false])))
-        #expect(!TelegramResume.anotherPlayerTookOver(reported(["bundleIdentifier": "com.tdesktop.Telegram", "playing": true])))
-        #expect(!TelegramResume.anotherPlayerTookOver(reported(["bundleIdentifier": "com.apple.Music", "playing": true])))
+    // A song paused long before a voice message was paused by the user, and doesn't come back after it.
+    @Test func onlyASongTheVoiceInterruptedIsExpectedBack() {
+        let now = Date()
+        #expect(TelegramResume.voiceInterrupted(songLastPlayed: now.addingTimeInterval(-1), now: now))
+        #expect(!TelegramResume.voiceInterrupted(songLastPlayed: now.addingTimeInterval(-60), now: now))
+        #expect(!TelegramResume.voiceInterrupted(songLastPlayed: nil, now: now))
     }
 
     @Test func aVoiceMessageNeverGetsRemembered() {
         #expect(TelegramResume.song(title: "today at 14:02", position: 3, remembered: song, pausedAt: 3) == nil)
-        #expect(!Privacy.isSafeTelegramLookup(title: "", artist: ""))
     }
 }
 
@@ -328,6 +342,15 @@ import Testing
         #expect(abs(resume.position(at: start.addingTimeInterval(25)) - 48.8) < 0.001)
     }
 
+    // Sound that starts long after the voice ended is something else, like a video in a chat.
+    @Test func aResumeThatNeverCameIsGivenUpSoonButAPauseIsWaitedOut() {
+        var resume = SilentResume(song: jojo, artwork: nil, rate: 1, pausedAt: 33.8)
+        #expect(resume.patience < 10)
+        resume.play(since: start)
+        resume.pause(at: start.addingTimeInterval(5))
+        #expect(resume.patience > 300)
+    }
+
     @Test func honorsTelegramsPlaybackSpeed() {
         var resume = SilentResume(song: jojo, artwork: nil, rate: 2, pausedAt: 10)
         resume.play(since: start)
@@ -364,191 +387,47 @@ import Testing
     }
 }
 
-@Suite struct Ads {
-    private func state(_ payload: [String: Any]) -> PlaybackState {
-        var state = PlaybackState()
-        state.apply(["type": "data", "diff": false, "payload": payload])
-        return state
+@Suite struct ChoosingAPlayer {
+    private func state(_ bundle: String, _ title: String, playing: Bool) -> PlaybackState {
+        PlaybackState(["bundleIdentifier": bundle, "title": title, "playing": playing])
+    }
+    private let t0 = Date(timeIntervalSince1970: 1_000_000)
+
+    @Test func theOneThatStartedLastIsShown() {
+        var players = Players()
+        let spotify = state("com.spotify.client", "S", playing: true), telegram = state("com.tdesktop.Telegram", "T", playing: true)
+        #expect(players.choose(from: [.spotify: spotify], now: t0)?.source == .spotify)
+        #expect(players.choose(from: [.spotify: spotify, .telegram: telegram], now: t0 + 1)?.source == .telegram)
+        // Still so on the next report, and back to Spotify once Telegram pauses.
+        #expect(players.choose(from: [.spotify: spotify, .telegram: telegram], now: t0 + 2)?.source == .telegram)
+        let paused = state("com.tdesktop.Telegram", "T", playing: false)
+        #expect(players.choose(from: [.spotify: spotify, .telegram: paused], now: t0 + 3)?.source == .spotify)
     }
 
-    // Payloads from a real recording of Spotify Free.
-    @Test func spotifyAdsAreDetected() {
-        #expect(AdDetector.isSpotifyAd(state([
-            "bundleIdentifier": "com.spotify.client", "title": "Disney+", "artist": "Disney+", "album": "",
-            "mediaType": "kMRMediaRemoteNowPlayingInfoTypeVideo", "trackNumber": 0, "durationMicros": 30_000_000.0, "playing": true,
-        ])))
-        #expect(AdDetector.isSpotifyAd(state([
-            "bundleIdentifier": "com.spotify.client", "title": "Spotify – Advertisement", "artist": "", "album": "",
-            "durationMicros": 30_060_000.0, "playing": true,
-        ])))
-        // An audio-only ad, which the first version missed.
-        #expect(AdDetector.isSpotifyAd(state([
-            "bundleIdentifier": "com.spotify.client", "title": "Experience classic operas at the Met",
-            "artist": "The Metropolitan Opera", "album": "", "mediaType": "kMRMediaRemoteNowPlayingInfoTypeAudio",
-            "trackNumber": 0, "durationMicros": 30_000_000.0, "playing": true,
-        ])))
+    // From a real session: Telegram paused, and macOS kept naming it while Spotify played on.
+    @Test func aPausedPlayerNeverHidesOneThatPlays() {
+        var players = Players()
+        let telegram = state("com.tdesktop.Telegram", "T", playing: false), spotify = state("com.spotify.client", "S", playing: true)
+        #expect(players.choose(from: [.telegram: telegram, .spotify: spotify], now: t0)?.state.title == "S")
     }
 
-    @Test func anUntaggedLocalFileIsNotAnAd() {
-        #expect(!AdDetector.isSpotifyAd(state([
-            "bundleIdentifier": "com.spotify.client", "title": "track01", "artist": "", "album": "",
-            "mediaType": "kMRMediaRemoteNowPlayingInfoTypeAudio", "trackNumber": 0, "durationMicros": 215_000_000.0,
-        ])))
+    @Test func withBothPausedTheOneShownStays() {
+        var players = Players()
+        _ = players.choose(from: [.telegram: state("com.tdesktop.Telegram", "T", playing: true)], now: t0)
+        let paused: [Source: PlaybackState] = [.telegram: state("com.tdesktop.Telegram", "T", playing: false), .spotify: state("com.spotify.client", "S", playing: false)]
+        #expect(players.choose(from: paused, now: t0 + 1)?.source == .telegram)
+        #expect(players.choose(from: [:], now: t0 + 2) == nil)
+        // A song that was paused before Lyps opened isn't news.
+        var fresh = Players()
+        #expect(fresh.choose(from: paused, now: t0) == nil)
     }
 
-    @Test func songsAreNotAds() {
-        #expect(!AdDetector.isSpotifyAd(state([
-            "bundleIdentifier": "com.spotify.client", "title": "Bluebird", "artist": "Lola Marsh", "album": "Remember Roses",
-            "mediaType": "kMRMediaRemoteNowPlayingInfoTypeAudio", "trackNumber": 5, "playing": true,
-        ])))
-        // A video with an album, like a video podcast, isn't taken for an ad.
-        #expect(!AdDetector.isSpotifyAd(state([
-            "bundleIdentifier": "com.spotify.client", "title": "Episode 12", "album": "Some Show",
-            "mediaType": "kMRMediaRemoteNowPlayingInfoTypeVideo", "trackNumber": 0,
-        ])))
-    }
-
-    @Test func otherAppsAreNeverSpotifyAds() {
-        #expect(!AdDetector.isSpotifyAd(state([
-            "bundleIdentifier": "org.chromium.Chromium", "title": "Science-backed. Thor-approved.",
-            "artist": "OfficialHillsPet", "album": "", "durationMicros": 30_060_000.0, "playing": true,
-        ])))
-    }
-
-    @MainActor @Test func mutesAtOnceAndUnmutesOnlyAfterTheAdReallyEnds() async throws {
-        var log: [String] = []
-        let muter = AdMuter(settle: 0.2, mute: { log.append("mute") }, unmute: { log.append("unmute") })
-        muter.update(adPlaying: true)
-        muter.update(adPlaying: true)
-        #expect(log == ["mute"])
-        // The recorded glitch: the next song appears for a moment mid-ad.
-        muter.update(adPlaying: false)
-        try await Task.sleep(for: .milliseconds(50))
-        muter.update(adPlaying: true)
-        try await Task.sleep(for: .milliseconds(300))
-        #expect(log == ["mute"])
-        muter.update(adPlaying: false)
-        try await Task.sleep(for: .milliseconds(300))
-        #expect(log == ["mute", "unmute"])
-    }
-
-    @MainActor @Test func releaseUnmutesImmediately() {
-        var log: [String] = []
-        let muter = AdMuter(mute: { log.append("mute") }, unmute: { log.append("unmute") })
-        muter.release()
-        #expect(log.isEmpty)
-        muter.update(adPlaying: true)
-        muter.release()
-        #expect(log == ["mute", "unmute"])
-    }
-}
-
-@Suite struct SpotifyAdTiming {
-    private func state(_ payload: [String: Any]) -> PlaybackState {
-        var state = PlaybackState()
-        state.apply(["type": "data", "diff": false, "payload": payload])
-        return state
-    }
-    private let t0 = Date(timeIntervalSince1970: 2_000_000)
-
-    // From a real recording: a 19-second Spotify ad, then Telegram started "Jojo" 5 seconds in.
-    @Test func anotherAppStartingDoesNotEndTheAd() {
-        var clock = SpotifyAdClock()
-        clock.observe(state(["bundleIdentifier": "com.spotify.client", "title": "Spotify", "album": "", "trackNumber": 0,
-                             "durationMicros": 19_000_000.0, "elapsedTimeMicros": 0.0, "playing": true,
-                             "timestampEpochMicros": t0.timeIntervalSince1970 * 1_000_000, "playbackRate": 1.0]), at: t0)
-        let telegram = t0.addingTimeInterval(5)
-        clock.observe(state(["bundleIdentifier": "com.tdesktop.Telegram", "title": "Jojo", "artist": "Winona Oak", "playing": true]), at: telegram)
-        #expect(clock.adPlaying(at: telegram.addingTimeInterval(2)))
-        #expect(clock.adPlaying(at: t0.addingTimeInterval(18.5)))
-        #expect(!clock.adPlaying(at: t0.addingTimeInterval(19.5)))
-    }
-
-    // From a real recording: "New York City Ballet" arrived claiming 30.06s into a 30s ad.
-    @Test func aStalePositionAtTheStartIsTakenAsANewAd() {
-        var clock = SpotifyAdClock()
-        clock.observe(state(["bundleIdentifier": "com.spotify.client", "title": "New York City Ballet", "album": "", "trackNumber": 0,
-                             "durationMicros": 30_000_000.0, "elapsedTimeMicros": 30_060_000.0, "playing": true,
-                             "timestampEpochMicros": t0.timeIntervalSince1970 * 1_000_000, "playbackRate": 0.0]), at: t0)
-        #expect(clock.adPlaying(at: t0.addingTimeInterval(11)))
-        #expect(!clock.adPlaying(at: t0.addingTimeInterval(31)))
-    }
-
-    @Test func aSongFromSpotifyEndsTheAdAtOnce() {
-        var clock = SpotifyAdClock()
-        clock.observe(state(["bundleIdentifier": "com.spotify.client", "title": "Disney+", "album": "", "trackNumber": 0,
-                             "durationMicros": 30_000_000.0, "elapsedTimeMicros": 0.0, "playing": false]), at: t0)
-        clock.observe(state(["bundleIdentifier": "com.spotify.client", "title": "Bluebird", "album": "Remember Roses",
-                             "trackNumber": 5, "durationMicros": 200_000_000.0, "playing": true]), at: t0.addingTimeInterval(1))
-        #expect(!clock.adPlaying(at: t0.addingTimeInterval(2)))
-    }
-
-    @Test func aDataGapFromSpotifyDoesNotEndTheAd() {
-        var clock = SpotifyAdClock()
-        clock.observe(state(["bundleIdentifier": "com.spotify.client", "title": "Purdue University Online", "album": "",
-                             "trackNumber": 0, "durationMicros": 30_000_000.0, "elapsedTimeMicros": 0.0, "playing": true,
-                             "timestampEpochMicros": t0.timeIntervalSince1970 * 1_000_000, "playbackRate": 1.0]), at: t0)
-        clock.observe(state(["bundleIdentifier": "com.spotify.client", "playing": true]), at: t0.addingTimeInterval(1))
-        #expect(clock.adPlaying(at: t0.addingTimeInterval(2)))
-    }
-}
-
-@Suite struct SpotifyAnswers {
-    private let sep = "\u{1F}"
-
-    @Test func anAdByItsID() throws {
-        let state = try #require(SpotifyScript.state(from: ["playing", "spotify:ad:000000012c603a6600000020316a17a1", "Carvana", "", "0", "30066", "8,4"].joined(separator: sep)))
-        #expect(state.isAdvertisement)
-        #expect(state.isPlaying)
-        #expect(abs(state.duration - 30.066) < 0.001)
-        #expect(AdDetector.isSpotifyAd(state))
-    }
-
-    @Test func aSong() throws {
-        let state = try #require(SpotifyScript.state(from: ["paused", "spotify:track:4Pq0kZ3uOEcJmEFmXxqZXL", "Bluebird", "Remember Roses", "5", "200990", "12.5"].joined(separator: sep)))
-        #expect(!state.isAdvertisement)
-        #expect(!state.isPlaying)
-        #expect(state.title == "Bluebird")
-        #expect(abs(state.position() - 12.5) < 0.001)
-        #expect(!AdDetector.isSpotifyAd(state))
-    }
-
-    @Test func stoppedOrGarbledAnswers() {
-        #expect(SpotifyScript.state(from: "stopped") == nil)
-        #expect(SpotifyScript.state(from: "playing\u{1F}x") == nil)
-    }
-}
-
-@Suite struct PlayerChoosing {
-    private func state(_ bundle: String, playing: Bool, title: String = "x") -> PlaybackState {
-        var state = PlaybackState()
-        state.apply(["type": "data", "diff": false, "payload": ["bundleIdentifier": bundle, "playing": playing, "title": title]])
-        return state
-    }
-
-    // From a real session: Telegram paused, and macOS kept reporting it while Spotify played on.
-    @Test func spotifysOwnAnswerWinsWhenMacOSIsStuckOnAPausedApp() {
-        let stuck = state("com.tdesktop.Telegram", playing: false)
-        let spotify = state("com.spotify.client", playing: true, title: "Song")
-        #expect(PlayerChoice.current(reported: stuck, spotify: spotify).title == "Song")
-    }
-
-    @Test func macOSWinsOtherwise() {
-        let telegram = state("com.tdesktop.Telegram", playing: true, title: "Telegram song")
-        #expect(PlayerChoice.current(reported: telegram, spotify: state("com.spotify.client", playing: true)).title == "Telegram song")
-        let paused = state("com.tdesktop.Telegram", playing: false, title: "Paused")
-        #expect(PlayerChoice.current(reported: paused, spotify: state("com.spotify.client", playing: false)).title == "Paused")
-        #expect(PlayerChoice.current(reported: paused, spotify: nil).title == "Paused")
-    }
-}
-
-@Suite struct LeftoverBridges {
-    @Test func onlyThisAppsBridgeScriptMatches() throws {
-        let script = "/Applications/Lyps.app/Contents/Resources/mediaremote-adapter.pl"
-        let pattern = try Regex(NowPlayingBridge.leftoverPattern(script: script))
-        #expect("/usr/bin/perl \(script) /Applications/Lyps.app/Contents/Frameworks/MediaRemoteAdapter.framework stream".contains(pattern))
-        // Another copy of Lyps, or a path that merely looks similar, isn't touched.
-        #expect(!"/usr/bin/perl /Users/me/Lyps.app/Contents/Resources/mediaremote-adapter.pl x stream".contains(pattern))
-        #expect(!"/usr/bin/perl /ApplicationsXLyps.app/Contents/Resources/mediaremote-adapter.pl x".contains(pattern))
+    // Playing a video in the browser used to make Lyps drop the song that was still playing.
+    @Test func otherAppsAreIgnoredAndOfTwoCopiesThePlayingOneCounts() {
+        var players = Players()
+        players.update([state("com.apple.Safari", "Video", playing: true), state("ru.keepcoder.Telegram", "Playing", playing: true),
+                        state("com.tdesktop.Telegram", "Idle", playing: false)])
+        #expect(players.states.count == 1)
+        #expect(players[.telegram]?.title == "Playing")
     }
 }

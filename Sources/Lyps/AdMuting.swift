@@ -7,150 +7,70 @@ private let log = Logger(subsystem: "app.lyps.Lyps", category: "ads")
 enum AdMuteMode: String, CaseIterable {
     case off, system, app
 
-    /// Prompts belong to the moment the user picks a mode: never at launch, never when another
-    /// setting changes, and the audio one only for muting just Spotify.
-    static func prompts(from old: AdMuteMode, to new: AdMuteMode) -> (automation: Bool, audioCapture: Bool) {
-        guard new != .off, new != old else { return (false, false) }
-        return (true, new == .app)
-    }
-
-    /// Mutes for an ad. Muting only Spotify gets `everything` as its fallback, for when macOS refuses.
-    func mute(spotifyOnly: (@escaping () -> Void) -> Void, everything: @escaping () -> Void) {
-        switch self {
-        case .off: return
-        case .system: everything()
-        case .app: spotifyOnly(everything)
-        }
+    /// Muting only Spotify needs macOS's audio permission. It's asked for when the user picks that
+    /// mode, and once after each update: Lyps has no paid Apple signature, so macOS forgets the
+    /// permission with every new version, and would otherwise ask in the middle of an ad.
+    static func needsPrompt(mode: AdMuteMode, askedFor asked: String?, version: String) -> Bool {
+        mode == .app && asked != version
     }
 }
 
-/// Whether Spotify is in an ad, judged only from Spotify's own reports. macOS reports one app at a
-/// time, so when another app starts playing mid-ad, Spotify goes quiet in the data while its ad
-/// plays on. Its reported length then says when the ad should end.
-struct SpotifyAdClock {
-    private(set) var endsAt: Date?
+/// What Spotify itself tells any app that listens, each time its track or play state changes. The
+/// track ID says outright whether it's an ad. Reading it needs no permission.
+struct SpotifyAnnouncement {
+    static let name = Notification.Name("com.spotify.client.PlaybackStateChanged")
 
-    mutating func observe(_ state: PlaybackState, at now: Date = Date()) {
-        guard state.bundleID == "com.spotify.client" else { return }
-        if AdDetector.isSpotifyAd(state) {
-            // A paused ad makes no sound, so nothing needs muting until it plays again.
-            guard state.isPlaying else { endsAt = nil; return }
-            // A new ad can arrive with no length yet, or with the last ad's finished position, so an
-            // ad that looks nearly over is taken as just starting. A typical ad is 30 seconds.
-            let length = state.duration > 0 ? state.duration : 30
-            let left = length - state.position(at: now)
-            endsAt = now.addingTimeInterval(left >= 2 ? left : length)
-        } else if !state.title.isEmpty {
-            endsAt = nil
-        }
-    }
+    let title: String
+    let isAd: Bool
+    let isPlaying: Bool
 
-    func adPlaying(at now: Date = Date()) -> Bool { endsAt.map { now < $0 } ?? false }
-
-    /// Spotify quit, so whatever it was playing is over.
-    mutating func reset() { endsAt = nil }
-}
-
-/// Asks Spotify what it's playing. macOS reports only one app as now playing, and it can stay on
-/// another app (a paused Telegram song, say) while Spotify plays on, songs and ads unseen. Spotify
-/// answers directly. Needs the Automation permission.
-///
-/// Every call here can block for a long time (the permission check waits on macOS and Spotify, and
-/// the first use waits on the user's answer), so all of it runs on one background queue, one call
-/// at a time, and nothing here may ever run on the main thread.
-enum SpotifyScript {
-    private static let bundleID = "com.spotify.client"
-    private static let separator = "\u{1F}"
-    private static let queue = DispatchQueue(label: "app.lyps.spotify")
-    /// Set once Spotify has answered, so polling never triggers macOS's prompt by surprise.
-    /// (macOS's own permission-check call hung on this Mac, so a real answer is the test.)
-    private static let allowedKey = "spotifyAutomationAllowed"
-    // Touched only on `queue`.
-    nonisolated(unsafe) private static var script: NSAppleScript?
-    nonisolated(unsafe) private static var busy = false
-    /// Checks Spotify is running first, because addressing a closed app opens it, and gives up after
-    /// 3 seconds rather than the default 2 minutes if Spotify hangs.
-    static let source = """
-        if application id "com.spotify.client" is not running then return "stopped"
-        with timeout of 3 seconds
-            tell application id "com.spotify.client"
-                set s to player state as string
-                if s is "stopped" then return "stopped"
-                set t to current track
-                set d to character id 31
-                return s & d & (id of t) & d & (name of t) & d & (album of t) & d & (track number of t) & d & (duration of t) & d & (player position)
-            end tell
-        end timeout
-        """
-
-    static var isRunning: Bool { !NSRunningApplication.runningApplications(withBundleIdentifier: bundleID).isEmpty }
-
-    /// Asks Spotify once, which makes macOS show its Automation prompt if it hasn't been answered.
-    static func requestPermission() {
-        guard isRunning else { return }
-        queue.async { _ = run(allowedOrNot: true) }
-    }
-
-    /// What Spotify is playing, in the same form as a Now Playing report, delivered on the main thread.
-    /// Skipped while the previous question is still waiting, and until Spotify has answered once.
-    static func ask(_ answer: @escaping @MainActor (PlaybackState) -> Void) {
-        guard isRunning, UserDefaults.standard.bool(forKey: allowedKey) else { return }
-        queue.async {
-            guard let state = run(allowedOrNot: false) else { return }
-            DispatchQueue.main.async { MainActor.assumeIsolated { answer(state) } }
-        }
-    }
-
-    /// Runs on `queue`. A refusal (-1743) is remembered, so Lyps stops asking.
-    private static func run(allowedOrNot: Bool) -> PlaybackState? {
-        guard !busy, isRunning else { return nil }
-        busy = true
-        defer { busy = false }
-        if script == nil { script = NSAppleScript(source: source) }
-        var error: NSDictionary?
-        let output = script?.executeAndReturnError(&error).stringValue
-        let code = error?[NSAppleScript.errorNumber] as? Int
-        let wasAllowed = UserDefaults.standard.bool(forKey: allowedKey)
-        let nowAllowed = allowed(answered: output != nil, errorCode: code, before: wasAllowed)
-        UserDefaults.standard.set(nowAllowed, forKey: allowedKey)
-        if output == nil {
-            log.error("spotify: no answer (\(String(describing: code), privacy: .public))")
-        }
-        return output.flatMap { state(from: $0) }
-    }
-
-    /// Whether to keep asking Spotify. An answer proves the permission; macOS's refusal (-1743) is
-    /// remembered so Lyps stops asking; any other failure, like Spotify being busy, changes nothing.
-    static func allowed(answered: Bool, errorCode: Int?, before: Bool) -> Bool {
-        if answered { return true }
-        return errorCode == -1743 ? false : before
-    }
-
-    /// Parses the script's answer: state, ID, name, album, track number, duration (ms), position (s).
-    static func state(from output: String, now: Date = Date()) -> PlaybackState? {
-        let parts = output.components(separatedBy: separator)
-        guard parts.count == 7 else { return nil }
-        let playing = parts[0] == "playing"
-        var state = PlaybackState()
-        state.apply(["type": "data", "diff": false, "payload": [
-            "bundleIdentifier": bundleID, "title": parts[2], "album": parts[3],
-            "trackNumber": Int(parts[4]) ?? 0, "durationMicros": (Double(parts[5]) ?? 0) * 1000,
-            "elapsedTimeMicros": (Double(parts[6].replacingOccurrences(of: ",", with: ".")) ?? 0) * 1_000_000,
-            "timestampEpochMicros": now.timeIntervalSince1970 * 1_000_000, "playing": playing,
-            "playbackRate": playing ? 1.0 : 0.0, "isAdvertisement": parts[1].hasPrefix("spotify:ad:"),
-        ] as [String: Any]])
-        return state
+    /// Nil when Spotify has stopped, which comes without a track.
+    init?(_ info: [AnyHashable: Any]?) {
+        guard let id = info?["Track ID"] as? String else { return nil }
+        title = info?["Name"] as? String ?? ""
+        isAd = id.hasPrefix("spotify:ad:")
+        isPlaying = info?["Player State"] as? String == "Playing"
     }
 }
 
-enum AdDetector {
-    /// Spotify never sets the advertisement flag. Recorded ads, video and audio-only alike, either
-    /// carry Spotify's own "Advertisement" title or have no album and no track number, unlike any
-    /// song. That also catches the placeholder in other languages, which has no track number at
-    /// all. The length limit keeps an untagged local file, which can also lack an album, playing.
-    static func isSpotifyAd(_ state: PlaybackState) -> Bool {
-        guard state.bundleID == "com.spotify.client" else { return false }
-        if state.isAdvertisement || state.title.localizedCaseInsensitiveContains("Advertisement") { return true }
+/// Whether Spotify is in an ad. Its own announcement decides. What macOS reports, which arrives a
+/// moment later, fills in only what no announcement covers: an ad already playing when Lyps opens.
+struct SpotifyAds {
+    private(set) var isAd = false
+    private(set) var isPlaying = false
+    private var announced: SpotifyAnnouncement?
+    private var reportedTitle: String?
+    /// What macOS was still reporting when the announcement came, so it isn't taken for news.
+    private var staleTitle: String?
+
+    var adPlaying: Bool { isAd && isPlaying }
+
+    mutating func announce(_ announcement: SpotifyAnnouncement?) {
+        announced = announcement
+        staleTitle = reportedTitle
+        isAd = announcement?.isAd ?? false
+        isPlaying = announcement?.isPlaying ?? false
+    }
+
+    mutating func report(_ state: PlaybackState?) {
+        guard let state else {
+            // Not reported yet, or Spotify quit; `announce(nil)` ends the ad when it quits.
+            reportedTitle = nil
+            return
+        }
+        reportedTitle = state.title
+        if state.title == staleTitle { return }
+        staleTitle = nil
+        isPlaying = state.isPlaying
+        if state.title.isEmpty || state.title == announced?.title { return }
+        isAd = Self.looksLikeAd(state)
+    }
+
+    /// Ads either carry Spotify's own "Advertisement" title or have no album and no track number,
+    /// unlike any song. That also catches the placeholder in other languages. The length limit
+    /// keeps an untagged local file, which can also lack an album, playing.
+    static func looksLikeAd(_ state: PlaybackState) -> Bool {
+        if state.album.isEmpty, state.title.localizedCaseInsensitiveContains("Advertisement") { return true }
         return state.album.isEmpty && (state.trackNumber ?? 0) == 0 && state.duration > 0 && state.duration <= 65
     }
 }
@@ -227,7 +147,7 @@ enum SystemMute {
         case false?:
             guard setMuted(device, true) else { return }
             remembered.append(uid)
-            log.info("ad: muted system output")
+            log.notice("ad: muted system output")
         }
     }
 
@@ -238,11 +158,19 @@ enum SystemMute {
         for uid in uids {
             if let device = device(uid: uid) { _ = setMuted(device, false) }
         }
-        log.info("ad: unmuted system output")
+        log.notice("ad: unmuted system output")
     }
 
     private static func address(_ selector: AudioObjectPropertySelector, _ scope: AudioObjectPropertyScope = kAudioObjectPropertyScopeGlobal) -> AudioObjectPropertyAddress {
         AudioObjectPropertyAddress(mSelector: selector, mScope: scope, mElement: kAudioObjectPropertyElementMain)
+    }
+
+    /// Calls back when sound moves to another output, like headphones being plugged in.
+    static func onOutputChange(_ changed: @escaping @MainActor () -> Void) {
+        var query = address(kAudioHardwarePropertyDefaultOutputDevice)
+        AudioObjectAddPropertyListenerBlock(AudioObjectID(kAudioObjectSystemObject), &query, .main) { _, _ in
+            MainActor.assumeIsolated { changed() }
+        }
     }
 
     static func defaultOutput() -> AudioDeviceID? {
@@ -329,61 +257,72 @@ final class SpotifyMute: @unchecked Sendable {
     private var outputUID: String?
     private var muting = false
 
-    /// Mutes Spotify. Calls `failed` on the main thread if macOS refuses, so the caller can mute
-    /// everything instead. A stream that never runs means the permission wasn't given.
+    /// Whether the user allowed System Audio Recording. Without it a tap runs but silences nothing,
+    /// and macOS has no public way to ask. If this one ever goes away, `mute` still notices a tap
+    /// that never starts.
+    private static let isAllowed: () -> Bool = {
+        typealias Preflight = @convention(c) (CFString, CFDictionary?) -> Int32
+        let tcc = dlopen("/System/Library/PrivateFrameworks/TCC.framework/TCC", RTLD_LAZY)
+        guard let symbol = dlsym(tcc, "TCCAccessPreflight") else { return { true } }
+        let preflight = unsafeBitCast(symbol, to: Preflight.self)
+        return { preflight("kTCCServiceAudioCapture" as CFString, nil) == 0 }
+    }()
+
+    /// Mutes Spotify. Calls `failed` if that can't work, so the caller can mute everything instead: at
+    /// once without the permission, or after a moment if no sound arrives.
+    @MainActor
     func mute(failed: @escaping @MainActor () -> Void) {
+        guard Self.isAllowed() else {
+            log.notice("ad: no System Audio Recording permission; muting everything instead")
+            return failed()
+        }
+        let meter = Meter()
         queue.async { [self] in
             guard !muting else { return }
             stop() // a permission check might still be running
-            guard start(muting: true) else { return report(failed) }
-            muting = true
-            log.info("ad: muted Spotify")
-            queue.asyncAfter(deadline: .now() + 1.5) { [self] in
-                guard muting, meter.buffers == 0 else { return }
-                log.error("ad: Spotify mute isn't receiving audio; muting everything instead")
-                stop()
-                muting = false
-                report(failed)
-            }
+            muting = start(muting: true, meter: meter)
+            if muting { log.notice("ad: muted Spotify") }
+        }
+        DispatchQueue.main.asyncAfter(deadline: .now() + 1.5) {
+            guard meter.buffers == 0 else { return }
+            log.error("ad: Spotify mute isn't receiving audio; muting everything instead")
+            MainActor.assumeIsolated { failed() }
         }
     }
 
     func unmute() {
         queue.async { [self] in
             guard muting else { return }
-            log.info("ad: unmuted Spotify; the tap diverted \(self.meter.summary, privacy: .public)")
+            log.notice("ad: unmuted Spotify; the tap diverted \(self.meter.summary, privacy: .public)")
             stop()
             muting = false
         }
     }
 
     /// Rebuilds the mute on the new output if the output changed mid-ad, such as headphones.
-    func followDefaultOutput() {
+    func followDefaultOutput(failed: @escaping @MainActor () -> Void) {
         queue.async { [self] in
             guard muting, let output = SystemMute.defaultOutput(), let uid = SystemMute.uid(of: output),
                   uid != outputUID else { return }
-            log.info("ad: output changed; moving the Spotify mute to it")
+            log.notice("ad: output changed; moving the Spotify mute to it")
             stop()
-            if !start(muting: true) { muting = false }
+            muting = start(muting: true, meter: Meter())
+            if !muting { DispatchQueue.main.async { MainActor.assumeIsolated { failed() } } }
         }
     }
 
     /// Runs an unmuted tap for a moment, so macOS asks for the permission now rather than mid-ad.
     func requestPermission() {
         queue.async { [self] in
-            guard !muting, start(muting: false) else { return }
+            guard !muting, start(muting: false, meter: Meter()) else { return }
             Thread.sleep(forTimeInterval: 0.5)
             log.info("ad: permission check, the tap received \(self.meter.summary, privacy: .public)")
             stop()
         }
     }
 
-    private func report(_ failed: @escaping @MainActor () -> Void) {
-        DispatchQueue.main.async { MainActor.assumeIsolated { failed() } }
-    }
-
-    private func start(muting: Bool) -> Bool {
-        meter = Meter()
+    private func start(muting: Bool, meter: Meter) -> Bool {
+        self.meter = meter
         let description = CATapDescription(stereoMixdownOfProcesses: [])
         description.bundleIDs = Array(Set(Self.knownBundleIDs + TelegramAudio.bundleIDs(withPrefix: "com.spotify.client")))
         description.muteBehavior = muting ? .muted : .unmuted
@@ -409,7 +348,6 @@ final class SpotifyMute: @unchecked Sendable {
         status = AudioHardwareCreateAggregateDevice(aggregate as CFDictionary, &device)
         guard status == noErr else { return fail("creating the audio device", status) }
 
-        let meter = self.meter
         status = AudioDeviceCreateIOProcIDWithBlock(&ioProc, device, DispatchQueue(label: "app.lyps.ad-mute.io")) { _, input, _, _, _ in
             meter.record(input)
         }

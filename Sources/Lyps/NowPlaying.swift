@@ -6,12 +6,16 @@ import os
 enum Source: String, CaseIterable {
     case spotify, telegram
 
-    init?(bundleID: String) {
-        switch bundleID {
-        case "com.spotify.client": self = .spotify
-        case "com.tdesktop.Telegram", "ru.keepcoder.Telegram": self = .telegram
-        default: return nil
+    var bundleIDs: [String] {
+        switch self {
+        case .spotify: ["com.spotify.client"]
+        case .telegram: ["com.tdesktop.Telegram", "ru.keepcoder.Telegram"]
         }
+    }
+
+    init?(bundleID: String) {
+        guard let source = Self.allCases.first(where: { $0.bundleIDs.contains(bundleID) }) else { return nil }
+        self = source
     }
 }
 
@@ -26,6 +30,12 @@ struct SilentResume {
     private(set) var position: TimeInterval
     /// When playback last started; nil while paused.
     private(set) var startedAt: Date?
+    private(set) var hasResumed = false
+
+    /// How long Telegram may stay silent before this is given up. It resumes a song right after the
+    /// voice ends, so sound that first comes much later is something else, like a video. Once the
+    /// song has resumed, a silence is the user pausing it.
+    var patience: TimeInterval { hasResumed ? 600 : 8 }
 
     init(song: Track, artwork: String?, rate: Double, pausedAt: TimeInterval) {
         (self.song, self.artwork, self.rate, position) = (song, artwork, rate, pausedAt)
@@ -40,6 +50,7 @@ struct SilentResume {
     mutating func play(since start: Date) {
         guard startedAt == nil else { return }
         startedAt = start
+        hasResumed = true
     }
 
     /// After a voice plays out, Telegram may report the song's exact position; better than the estimate.
@@ -59,23 +70,17 @@ struct SilentResume {
     /// What Now Playing would have reported, so the rest of Lyps needs no special case.
     var reported: PlaybackState {
         var payload: [String: Any] = [
-            "bundleIdentifier": "com.tdesktop.Telegram", "title": song.title, "artist": song.artist,
-            "album": song.album, "durationMicros": song.duration * 1_000_000,
-            "elapsedTimeMicros": position * 1_000_000, "playing": isPlaying, "playbackRate": isPlaying ? rate : 0,
+            "bundleIdentifier": "com.tdesktop.Telegram", "elapsedTimeMicros": position * 1_000_000,
+            "playing": isPlaying, "playbackRate": isPlaying ? rate : 0,
         ]
         if let startedAt { payload["timestampEpochMicros"] = startedAt.timeIntervalSince1970 * 1_000_000 }
-        if let artwork { payload["artworkData"] = artwork }
-        var state = PlaybackState()
-        state.apply(["type": "data", "diff": false, "payload": payload])
-        return state
+        return PlaybackState(payload).showing(song, artwork: artwork)
     }
 }
 
 enum TelegramAudio {
-    private static let bundleIDs = ["com.tdesktop.Telegram", "ru.keepcoder.Telegram"]
-
     static var isRunning: Bool {
-        bundleIDs.contains { !NSRunningApplication.runningApplications(withBundleIdentifier: $0).isEmpty }
+        Source.telegram.bundleIDs.contains { !NSRunningApplication.runningApplications(withBundleIdentifier: $0).isEmpty }
     }
 
     /// Bundle IDs of processes macOS knows as audio clients, such as an app's helper processes.
@@ -97,7 +102,7 @@ enum TelegramAudio {
             return FileManager.default.fileExists(atPath: flag)
         }
         #endif
-        let telegram = bundleIDs.flatMap { NSRunningApplication.runningApplications(withBundleIdentifier: $0) }.map(\.processIdentifier)
+        let telegram = Source.telegram.bundleIDs.flatMap { NSRunningApplication.runningApplications(withBundleIdentifier: $0) }.map(\.processIdentifier)
         guard !telegram.isEmpty else { return false }
         return audioProcesses().contains { process in
             telegram.contains(property(process, kAudioProcessPropertyPID, pid_t(0)))
@@ -137,45 +142,68 @@ enum TelegramResume {
         return remembered
     }
 
-    /// Another player started, so a Telegram song continuing silently isn't what's playing anymore.
-    static func anotherPlayerTookOver(_ reported: PlaybackState) -> Bool {
-        guard let source = Source(bundleID: reported.bundleID) else { return false }
-        return source != .telegram && reported.isPlaying
-    }
-
-    /// With no Telegram sound for this long after a voice message, the song isn't coming back.
-    static let giveUpAfter: TimeInterval = 600
-}
-
-enum PlayerChoice {
-    /// macOS reports one app, and can keep reporting one that's paused (a Telegram song, say) while
-    /// Spotify plays on. Spotify's own answer is used then, so its lyrics and ads aren't missed.
-    static func current(reported: PlaybackState, spotify: PlaybackState?) -> PlaybackState {
-        guard !reported.isPlaying, let spotify, spotify.isPlaying else { return reported }
-        return spotify
+    /// Telegram pauses a song itself just before a voice message plays. One paused earlier was paused
+    /// by the user, and won't come back when the voice ends.
+    static func voiceInterrupted(songLastPlayed: Date?, now: Date = Date()) -> Bool {
+        songLastPlayed.map { now.timeIntervalSince($0) < 3 } ?? false
     }
 }
 
-/// What the bridge has reported so far. Updates are diffs: a null value removes a key.
-struct PlaybackState {
-    private var fields: [String: Any] = [:]
+/// Every player's latest state, and which one's song to show. Each is followed on its own, because
+/// macOS names a single app as now playing: whichever started last, browser tabs included.
+struct Players {
+    private(set) var states: [Source: PlaybackState] = [:]
+    private var startedAt: [Source: Date] = [:]
+    private var shown: Source?
 
-    mutating func apply(_ message: [String: Any]) {
-        guard let payload = message["payload"] as? [String: Any] else { return }
-        if message["diff"] as? Bool != true { fields = [:] }
-        for (key, value) in payload {
-            fields[key] = value is NSNull ? nil : value
+    subscript(source: Source) -> PlaybackState? { states[source] }
+
+    mutating func update(_ reported: [PlaybackState]) {
+        states = [:]
+        for state in reported {
+            guard let source = Source(bundleID: state.bundleID) else { continue }
+            // Two copies of an app can run at once; the one that's playing matters.
+            if states[source]?.isPlaying != true { states[source] = state }
         }
     }
 
+    /// Picks among the players that have a song: one that's playing beats one that's paused, and of
+    /// two playing, the one that started last. With all paused, the one already shown stays.
+    mutating func choose(from songs: [Source: PlaybackState], now: Date = Date()) -> (source: Source, state: PlaybackState)? {
+        for source in Source.allCases {
+            if songs[source]?.isPlaying != true { startedAt[source] = nil }
+            else if startedAt[source] == nil { startedAt[source] = now }
+        }
+        let playing = startedAt.max { $0.value < $1.value }?.key
+        shown = playing ?? shown.flatMap { songs[$0] == nil ? nil : $0 }
+        return shown.flatMap { source in songs[source].map { (source, $0) } }
+    }
+}
+
+/// What one player reported.
+struct PlaybackState {
+    private var fields: [String: Any]
+
+    init(_ fields: [String: Any] = [:]) { self.fields = fields }
+
+    /// The same playback, but of `song`: for when a player leaves out what it's playing.
+    func showing(_ song: Track, artwork: String?) -> PlaybackState {
+        var copy = self
+        copy.fields["title"] = song.title
+        copy.fields["artist"] = song.artist
+        copy.fields["album"] = song.album
+        copy.fields["durationMicros"] = song.duration * 1_000_000
+        copy.fields["artworkData"] = artwork
+        return copy
+    }
+
+    var track: Track { Track(title: title, artist: artist, album: album, duration: duration) }
     var title: String { fields["title"] as? String ?? "" }
     var artist: String { fields["artist"] as? String ?? "" }
     var album: String { fields["album"] as? String ?? "" }
     var isPlaying: Bool { fields["playing"] as? Bool ?? false }
     var artworkBase64: String? { fields["artworkData"] as? String }
-    var mediaType: String { fields["mediaType"] as? String ?? "" }
     var trackNumber: Int? { (fields["trackNumber"] as? NSNumber)?.intValue }
-    var isAdvertisement: Bool { fields["isAdvertisement"] as? Bool ?? false }
     var duration: TimeInterval { (fields["durationMicros"] as? Double ?? 0) / 1_000_000 }
     var bundleID: String { fields["bundleIdentifier"] as? String ?? "" }
 
@@ -192,25 +220,31 @@ struct PlaybackState {
     }
 }
 
-/// Runs the bridge as a child process and delivers its JSON lines on the main thread.
+/// Runs the bridge as a child process and delivers what it reports on the main thread.
 final class NowPlayingBridge {
-    var onMessage: (([String: Any]) -> Void)?
-    /// True once the bridge keeps dying, which most likely means a macOS update closed the loophole.
+    var onPlayers: (([PlaybackState]) -> Void)?
+    /// False once the bridge keeps dying, which most likely means a macOS update closed the loophole.
     var onHealthChange: ((Bool) -> Void)?
 
     private var process: Process?
     private var failures = 0
     private var wanted = false
 
+    /// Loads the bridge library into perl, one of the system's own programs, which may read Now Playing.
+    private static let loader = """
+        use DynaLoader;
+        my $bridge = DynaLoader::dl_load_file($ARGV[0], 0) or die DynaLoader::dl_error();
+        DynaLoader::dl_install_xsub("main::stream", DynaLoader::dl_find_symbol($bridge, "lyps_stream"));
+        &stream();
+        """
+
     private var command: (executable: String, arguments: [String])? {
         #if DEBUG
         if let fake = ProcessInfo.processInfo.environment["LYPS_BRIDGE"] { return ("/bin/sh", ["-c", fake]) }
         #endif
-        let main = Bundle.main
-        guard let script = main.path(forResource: "mediaremote-adapter", ofType: "pl"),
-              let framework = main.privateFrameworksURL?.appendingPathComponent("MediaRemoteAdapter.framework").path,
-              FileManager.default.fileExists(atPath: framework) else { return nil }
-        return ("/usr/bin/perl", [script, framework, "stream", "--micros", "--debounce=150", "--allow-missing-title"])
+        guard let library = Bundle.main.privateFrameworksURL?.appendingPathComponent("PlayerBridge.dylib").path,
+              FileManager.default.fileExists(atPath: library) else { return nil }
+        return ("/usr/bin/perl", ["-e", Self.loader, library])
     }
 
     var isAvailable: Bool { command != nil }
@@ -222,26 +256,7 @@ final class NowPlayingBridge {
         wanted = true
         let bundle = Bundle.main.bundleURL
         if bundle.pathExtension == "app" { Self.clearQuarantine(in: bundle) }
-        Self.stopLeftoverBridges()
         launch()
-    }
-
-    nonisolated(unsafe) private static var leftoversChecked = false
-
-    /// A bridge outlives Lyps when Lyps is force-quit or crashes, and keeps running until its next
-    /// write fails. Those have no parent left, which tells them apart from another copy's bridge.
-    private static func stopLeftoverBridges() {
-        guard !leftoversChecked, let script = Bundle.main.path(forResource: "mediaremote-adapter", ofType: "pl") else { return }
-        leftoversChecked = true
-        let pkill = Process()
-        pkill.executableURL = URL(fileURLWithPath: "/usr/bin/pkill")
-        pkill.arguments = ["-P", "1", "-f", leftoverPattern(script: script)]
-        try? pkill.run()
-        pkill.waitUntilExit()
-    }
-
-    static func leftoverPattern(script: String) -> String {
-        "^/usr/bin/perl " + NSRegularExpression.escapedPattern(for: script) + " "
     }
 
     /// perl refuses to load the bridge from an app bundle still flagged as downloaded. Running at all
@@ -267,6 +282,8 @@ final class NowPlayingBridge {
         let process = Process()
         process.executableURL = URL(fileURLWithPath: command.executable)
         process.arguments = command.arguments
+        let players = Source.allCases.flatMap(\.bundleIDs).joined(separator: ",")
+        process.environment = ProcessInfo.processInfo.environment.merging(["LYPS_PLAYERS": players]) { $1 }
         let output = Pipe()
         process.standardOutput = output
         process.standardError = FileHandle.nullDevice
@@ -280,11 +297,11 @@ final class NowPlayingBridge {
                 let line = buffer[buffer.startIndex..<newline]
                 let message = try? JSONSerialization.jsonObject(with: line) as? [String: Any]
                 buffer = Data(buffer[buffer.index(after: newline)...])
-                guard let message else { continue }
+                guard let players = message?["players"] as? [[String: Any]] else { continue }
                 DispatchQueue.main.async {
                     guard let self else { return }
                     if self.failures > 0 { self.failures = 0; self.onHealthChange?(true) }
-                    self.onMessage?(message)
+                    self.onPlayers?(players.map(PlaybackState.init))
                 }
             }
         }

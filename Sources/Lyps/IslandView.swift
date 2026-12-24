@@ -37,7 +37,7 @@ struct IslandView: View {
         .scaleEffect(shown || reduceMotion ? 1 : 0.92)
         .frame(maxWidth: .infinity, maxHeight: .infinity)
         // Clicking opens the song's lyrics: to read their timings, edit, time or add them.
-        .onTapGesture { if model.status != .loading { model.onOpenLyrics() } }
+        .onTapGesture { model.onOpenLyrics() }
         .accessibilityAction(named: "Open lyrics") { model.onOpenLyrics() }
         .onHover { over in
             withAnimation(.easeOut(duration: 0.18)) { hovering = over }
@@ -95,11 +95,11 @@ struct IslandView: View {
             case .found:
                 slidingLines
             case .loading:
-                staticRows(first: model.track?.title ?? "", second: model.track?.artist ?? "")
+                staticRows(first: model.track?.title ?? "", second: model.isOffline ? "Can't reach LRCLIB, trying again…" : model.track?.artist ?? "")
             case .plain:
                 staticRows(first: model.track?.title ?? "", second: "Lyrics aren't synced · click to read or time them")
             case .unavailable:
-                staticRows(first: model.track?.title ?? "", second: "No lyrics found · click to add them")
+                staticRows(first: model.track?.title ?? "", second: "No lyrics found · click to find them")
             }
             if !reduceMotion, let captionText {
                 caption(captionText)

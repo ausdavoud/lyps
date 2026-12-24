@@ -2,66 +2,164 @@ import AppKit
 import Carbon.HIToolbox
 import SwiftUI
 
-struct SettingsView: View {
+/// The usual macOS settings window: tabs in the toolbar, each a grouped form.
+@MainActor
+func makeSettingsWindow(settings: Settings, checkForUpdates: @escaping () -> Void, setRecording: @escaping (Bool) -> Void) -> NSWindow {
+    let tabs = NSTabViewController()
+    tabs.tabStyle = .toolbar
+    func add(_ title: String, _ symbol: String, _ pane: some View) {
+        let host = NSHostingController(rootView: pane.formStyle(.grouped).scrollDisabled(true)
+            .frame(width: 500).fixedSize(horizontal: false, vertical: true))
+        host.sizingOptions = .preferredContentSize
+        host.title = title
+        let item = NSTabViewItem(viewController: host)
+        item.label = title
+        item.image = NSImage(systemSymbolName: symbol, accessibilityDescription: nil)
+        tabs.addTabViewItem(item)
+    }
+    add("General", "gearshape", GeneralPane(settings: settings, checkForUpdates: checkForUpdates))
+    add("Lyrics", "quote.bubble", LyricsPane(settings: settings))
+    add("Ads", "speaker.slash", AdsPane(settings: settings))
+    add("Shortcuts", "command", ShortcutsPane(settings: settings, setRecording: setRecording))
+
+    let window = NSWindow(contentViewController: tabs)
+    window.styleMask = [.titled, .closable]
+    window.toolbarStyle = .preference
+    window.isReleasedWhenClosed = false
+    return window
+}
+
+private struct GeneralPane: View {
     @Bindable var settings: Settings
-    /// Pauses global shortcuts while recording, so the old combination can be pressed again.
-    let setRecording: (Bool) -> Void
-    let shortcutFailures: Set<String>
+    let checkForUpdates: () -> Void
 
     var body: some View {
         Form {
-            Section("Behavior") {
-                Toggle("Lyps is on", isOn: $settings.enabled)
-                Toggle("Show automatically when a song plays", isOn: $settings.autoShow)
-                Toggle("Always on top", isOn: $settings.alwaysOnTop)
-            }
-            Section("Island") {
-                Toggle("Show artwork", isOn: $settings.showArtwork)
-                Toggle("Show next line", isOn: $settings.showNextLine)
-            }
             Section {
-                Toggle("Spotify", isOn: $settings.spotify)
-                Toggle("Telegram", isOn: $settings.telegram)
-            } header: {
-                Text("Sources")
-            } footer: {
-                Text("Song titles and artists are sent to LRCLIB to find lyrics. Telegram voice messages are never sent.")
-                    .font(.caption).foregroundStyle(.secondary)
-            }
-            Section {
-                Picker("Mute Spotify ads", selection: $settings.adMute) {
-                    Text("Off").tag(AdMuteMode.off)
-                    Text("Mute all sound").tag(AdMuteMode.system)
-                    Text("Mute only Spotify").tag(AdMuteMode.app)
+                Toggle(isOn: $settings.enabled) {
+                    Text("Lyps")
+                    Text("Off, it doesn't read what's playing or send anything.")
                 }
-            } header: {
-                Text("Ads")
-            } footer: {
-                Text("Sound comes back as soon as the ad ends. Muting only Spotify needs the System Audio Recording permission, which macOS asks for the first time; Lyps doesn't record or listen to anything.")
-                    .font(.caption).foregroundStyle(.secondary)
             }
             Section {
-                Toggle("Check for updates automatically", isOn: $settings.checkForUpdates)
-            } header: {
-                Text("Updates")
-            } footer: {
-                Text("Lyps asks GitHub for the latest version once a day, and the menu says when one is out. You can also check from the menu anytime.")
-                    .font(.caption).foregroundStyle(.secondary)
+                Toggle(isOn: $settings.autoShow) {
+                    Text("Show lyrics when a song plays")
+                    Text("Hiding them lasts until the next song.")
+                }
+                Toggle("Keep above other windows", isOn: $settings.alwaysOnTop)
             }
-            Section("Shortcuts") {
-                ShortcutRow(title: "Show or hide lyrics", shortcut: $settings.toggleLyricsShortcut,
-                            fallback: .toggleLyrics, failed: shortcutFailures.contains("lyrics"), setRecording: setRecording)
-                ShortcutRow(title: "Turn Lyps on or off", shortcut: $settings.togglePowerShortcut,
-                            fallback: .togglePower, failed: shortcutFailures.contains("power"), setRecording: setRecording)
-                ShortcutRow(title: "Show lyrics earlier", shortcut: $settings.lyricsEarlierShortcut,
-                            fallback: .lyricsEarlier, failed: shortcutFailures.contains("earlier"), setRecording: setRecording)
-                ShortcutRow(title: "Show lyrics later", shortcut: $settings.lyricsLaterShortcut,
-                            fallback: .lyricsLater, failed: shortcutFailures.contains("later"), setRecording: setRecording)
+            Section {
+                Toggle(isOn: $settings.checkForUpdates) {
+                    Text("Check for updates daily")
+                    Text("Asks GitHub for the latest version. Nothing is installed by itself.")
+                }
+                LabeledContent("Version \(Updates.currentVersion)") {
+                    Button("Check Now", action: checkForUpdates)
+                }
             }
         }
-        .formStyle(.grouped)
-        .frame(width: 420)
-        .fixedSize(horizontal: false, vertical: true)
+    }
+}
+
+private struct LyricsPane: View {
+    @Bindable var settings: Settings
+
+    var body: some View {
+        Form {
+            Section("Follow songs in") {
+                Toggle(isOn: $settings.spotify) { AppLabel(name: "Spotify", source: .spotify) }
+                Toggle(isOn: $settings.telegram) { AppLabel(name: "Telegram", source: .telegram) }
+            }
+            Section("On the island") {
+                Toggle("Artwork", isOn: $settings.showArtwork)
+                Toggle("Next line", isOn: $settings.showNextLine)
+            }
+            Section {
+                Toggle(isOn: $settings.otherSources) {
+                    Text("Search other sites when LRCLIB has nothing")
+                    Text("NetEase and lyrics.ovh. Their lyrics are only shown, never saved or published.")
+                }
+            } header: {
+                Text("Finding lyrics")
+            } footer: {
+                Text("Titles and artists of playing songs are sent to LRCLIB, and to these sites if you turn them on or press Find Lyrics. Telegram voice messages never are.")
+                    .font(.callout).foregroundStyle(.secondary)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+            }
+        }
+    }
+}
+
+private struct AppLabel: View {
+    let name: String
+    let source: Source
+
+    var body: some View {
+        HStack(spacing: 8) {
+            if let app = source.bundleIDs.lazy.compactMap(NSWorkspace.shared.urlForApplication(withBundleIdentifier:)).first {
+                Image(nsImage: NSWorkspace.shared.icon(forFile: app.path)).resizable().frame(width: 22, height: 22)
+            }
+            Text(name)
+        }
+    }
+}
+
+private struct AdsPane: View {
+    @Bindable var settings: Settings
+
+    var body: some View {
+        Form {
+            Section {
+                Picker("When Spotify plays an ad", selection: $settings.adMute) {
+                    choice("Do nothing", "Ads play as usual.").tag(AdMuteMode.off)
+                    choice("Mute Spotify", "Everything else keeps playing.").tag(AdMuteMode.app)
+                    choice("Mute all sound", "Mutes your Mac until the ad ends.").tag(AdMuteMode.system)
+                }
+                .pickerStyle(.radioGroup)
+            } footer: {
+                Text("Muting only Spotify needs the System Audio Recording permission, which macOS asks for again after each update. Lyps discards the sound; it doesn't record or listen. Without the permission, ads mute all sound instead.")
+                    .font(.callout).foregroundStyle(.secondary)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+            }
+        }
+    }
+
+    private func choice(_ title: String, _ detail: String) -> some View {
+        VStack(alignment: .leading, spacing: 1) {
+            Text(title)
+            Text(detail).font(.callout).foregroundStyle(.secondary)
+        }
+        .padding(.vertical, 3)
+    }
+}
+
+private struct ShortcutsPane: View {
+    @Bindable var settings: Settings
+    /// Pauses global shortcuts while recording, so the old combination can be pressed again.
+    let setRecording: (Bool) -> Void
+
+    var body: some View {
+        Form {
+            Section {
+                row("Show or hide lyrics", $settings.toggleLyricsShortcut, .toggleLyrics, "lyrics")
+                row("Turn Lyps on or off", $settings.togglePowerShortcut, .togglePower, "power")
+            }
+            Section {
+                row("Lyrics earlier", $settings.lyricsEarlierShortcut, .lyricsEarlier, "earlier")
+                row("Lyrics later", $settings.lyricsLaterShortcut, .lyricsLater, "later")
+            } header: {
+                Text("Timing")
+            } footer: {
+                Text("Each press moves the lyrics by a quarter of a second, and Lyps remembers it for the song.")
+                    .font(.callout).foregroundStyle(.secondary)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+            }
+        }
+    }
+
+    private func row(_ title: String, _ shortcut: Binding<Shortcut>, _ fallback: Shortcut, _ name: String) -> some View {
+        ShortcutRow(title: title, shortcut: shortcut, fallback: fallback,
+                    failed: settings.shortcutFailures.contains(name), setRecording: setRecording)
     }
 }
 
@@ -77,19 +175,21 @@ private struct ShortcutRow: View {
 
     var body: some View {
         LabeledContent {
-            HStack(spacing: 6) {
-                if shortcut != fallback {
-                    Button("Reset") { shortcut = fallback }.buttonStyle(.link).font(.caption)
+            HStack(spacing: 8) {
+                if shortcut != fallback, !recording {
+                    Button("Reset", systemImage: "arrow.counterclockwise") { shortcut = fallback }
+                        .labelStyle(.iconOnly).buttonStyle(.borderless)
+                        .help("Back to \(fallback.display)")
                 }
-                Button(recording ? "Press keys…" : shortcut.display, action: toggleRecording)
-                    .monospacedDigit()
-                    .accessibilityLabel("\(title): \(shortcut.display). Change shortcut.")
+                Button(action: toggleRecording) {
+                    Text(recording ? "Press keys…" : shortcut.display).monospacedDigit().frame(minWidth: 72)
+                }
+                .tint(recording ? .accentColor : nil)
+                .accessibilityLabel("\(title): \(shortcut.display). Change shortcut.")
             }
         } label: {
             Text(title)
-            if failed {
-                Text("This shortcut is taken, by another app or another Lyps shortcut.").font(.caption).foregroundStyle(.red)
-            }
+            if failed { Text("Already used by another app or another Lyps shortcut.").foregroundStyle(.red) }
         }
         .onDisappear(perform: stopRecording)
     }

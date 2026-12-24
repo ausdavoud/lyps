@@ -15,6 +15,11 @@ struct LyricLine: Codable, Equatable {
 struct Lyrics: Codable, Equatable {
     var synced: [LyricLine] = []
     var plain: [String] = []
+    /// Where the words came from, when that's neither LRCLIB nor the user. Those belong to their
+    /// publishers: they may be shown here, but never published, even after the user edits them.
+    var source: String? = nil
+
+    var isEmpty: Bool { synced.isEmpty && plain.isEmpty }
 
     /// One entry per sung line; blank lines only separate verses.
     static func plainLines(_ text: String?) -> [String] {
@@ -79,6 +84,7 @@ enum LyricsText {
 struct TimingSession {
     let track: Track
     let lines: [String]
+    var source: String? = nil
     private(set) var times: [TimeInterval] = []
 
     /// The line the next tap times.
@@ -167,44 +173,59 @@ enum TimingNudge {
 
 enum TitleCleaner {
     private static let audioExtension = /(?i)\.(mp3|m4a|flac|ogg|opus|wav|aac|wma)$/
-    private static let noiseBrackets = /(?i)\s*[\(\[][^\)\]]*(official|video|lyric|audio|visuali[sz]er|\bhd\b|\b4k\b|\bmv\b|feat\.?|ft\.?)[^\)\]]*[\)\]]/
+    private static let noiseBrackets = /(?i)\s*[\(\[][^\)\]]*(official|video|lyric|audio|visuali[sz]er|\bhd\b|\b4k\b|\bmv\b|feat\.?|ft\.?|\b(128|192|256|320)\b)[^\)\]]*[\)\]]/
+    /// Telegram channels sign the files they post, in the title or the artist.
+    private static let signature = /(?i)(https?:\/\/\S+|\bwww\.\S+|\bt\.me\/\S+|(^|\s)@\w{3,}|\b[\w-]+\.(com|ir|net|org)\b)/
+    private static let trackNumber = /^\d{2}\s*[.\-–]\s+/
+    private static let separators = [" - ", " – ", " — ", " • ", " | "]
 
-    /// What to search for, given what a player reports. Telegram music files often carry
-    /// "Artist - Song (Official Audio)" or a file name as their title.
-    static func clean(title: String, artist: String) -> (title: String, artist: String) {
-        var cleanTitle = title.replacing(audioExtension, with: "")
-        let isFile = cleanTitle != title
-        if isFile { cleanTitle = cleanTitle.replacingOccurrences(of: "_", with: " ") }
-        cleanTitle = cleanTitle.replacing(noiseBrackets, with: "").trimmingCharacters(in: .whitespaces)
+    static func isAudioFile(_ title: String) -> Bool { title.contains(audioExtension) }
 
-        var cleanArtist = artist.trimmingCharacters(in: .whitespaces)
-        for separator in [" - ", " – ", " — "] {
-            let parts = cleanTitle.components(separatedBy: separator)
-            if parts.count == 2, !parts[0].isEmpty, !parts[1].isEmpty {
-                // shortcut: assumes "Artist - Song" order, the common form; reversed names just won't match.
-                cleanArtist = parts[0].trimmingCharacters(in: .whitespaces)
-                cleanTitle = parts[1].trimmingCharacters(in: .whitespaces)
-                break
-            }
+    /// What the song might be called, likeliest first. Spotify adds "Song - Remastered 2011". Telegram
+    /// files often have "Artist - Song (Official Audio)", or the reverse, or a file name as their title.
+    static func readings(title: String, artist: String) -> [(title: String, artist: String)] {
+        var name = title.replacing(audioExtension, with: "")
+        if name != title { name = name.replacingOccurrences(of: "_", with: " ") }
+        name = strip(name.replacing(noiseBrackets, with: "").replacing(trackNumber, with: ""))
+        let artist = strip(artist)
+
+        for separator in separators {
+            let parts = name.components(separatedBy: separator).map { $0.trimmingCharacters(in: .whitespaces) }
+            guard parts.count == 2, !parts[0].isEmpty, !parts[1].isEmpty else { continue }
+            let split = [(title: parts[1], artist: parts[0]), (title: parts[0], artist: parts[1])]
+            if artist.isEmpty { return split }
+            if Matching.overlaps(parts[0], artist) { return [(parts[1], artist)] }
+            if Matching.overlaps(parts[1], artist) { return [(parts[0], artist)] }
+            return [(parts[0], artist)] + split
         }
-        return (cleanTitle, cleanArtist)
+        return [(name, artist)]
+    }
+
+    /// An empty result means the signature was all there was, so the original stays.
+    private static func strip(_ text: String) -> String {
+        let stripped = text.replacing(signature, with: "").trimmingCharacters(in: .whitespaces.union(.init(charactersIn: "-–—|•")))
+        return stripped.isEmpty ? text.trimmingCharacters(in: .whitespaces) : stripped
     }
 }
 
 // MARK: - Privacy
 
 enum Privacy {
-    private static let clockTime = /\p{Nd}{1,2}[:.٫]\p{Nd}{2}/
+    /// A clock time on its own, not part of a longer number like a date or a version.
+    private static let clockTime = /(^|[^\p{Nd}:.٫])\p{Nd}{1,2}([:.٫]|\s?h\s?)\p{Nd}{2}($|[^\p{Nd}:.٫])/
+    private static let labels: Set = ["voice message", "video message", "audio", "unknown track"]
 
-    /// Telegram Desktop reports voice messages to Now Playing, with the date and time as the
-    /// title and the sender's name as the artist. They have no flag, and their labels are
-    /// translated, so this refuses anything shaped like one. A song really named "12:51"
-    /// loses lyrics, which is the right way for this to fail.
-    static func isSafeTelegramLookup(title: String, artist: String) -> Bool {
-        if title.contains(clockTime) { return false }
-        if !artist.isEmpty { return true }
-        // Untitled voice and video notes have only a generic label; untagged songs have a file name.
-        return title.contains(/\.\w{2,4}$/) || title.contains(" - ")
+    /// Telegram reports voice messages to Now Playing too, with nothing marking them, and their
+    /// sender's name must never be looked up. Telegram Desktop titles one with its date and time and
+    /// names the sender as the artist: "today at 14:02" by "Sara", with the words translated. A song
+    /// can lack an artist, but a dated voice message never does. Telegram for macOS does it the
+    /// other way around: "Sara" by "Voice Message".
+    /// A song with a time inside its title, like "11:11 (Acoustic)", loses lyrics; that's the right way to fail.
+    static func isVoiceMessage(title: String, artist: String) -> Bool {
+        if labels.contains(artist.lowercased()) { return true }
+        if artist.isEmpty { return labels.contains(title.lowercased()) }
+        let onlyATime = !title.contains(where: \.isLetter)
+        return title.contains(clockTime) && !onlyATime && !TitleCleaner.isAudioFile(title)
     }
 }
 
@@ -233,34 +254,51 @@ struct LRCLIBRecord: Decodable {
 }
 
 enum Matching {
-    private static func normalized(_ text: String) -> String {
+    static func normalized(_ text: String) -> String {
         text.folding(options: [.caseInsensitive, .diacriticInsensitive, .widthInsensitive], locale: nil)
             .filter { $0.isLetter || $0.isNumber }
     }
 
-    private static func overlaps(_ a: String, _ b: String) -> Bool {
+    /// "Song (Live)" and "Song - Remastered 2011" are both "Song"; the length tells versions apart.
+    private static func base(_ title: String) -> String {
+        let bare = normalized(title.replacing(/\s*[\(\[][^\)\]]*[\)\]]/, with: "").replacing(/\s+[-–]\s.*$/, with: ""))
+        return bare.isEmpty ? normalized(title) : bare
+    }
+
+    static func overlaps(_ a: String, _ b: String) -> Bool {
         let (a, b) = (normalized(a), normalized(b))
         return !a.isEmpty && !b.isEmpty && (a.contains(b) || b.contains(a))
     }
 
-    /// Search results can be for a different song, and wrong lyrics are worse than none.
-    /// The title must match, and so must the duration, or the artist when duration is unknown.
-    /// With `synced` false, it looks for plain lyrics instead.
-    static func best(_ records: [LRCLIBRecord], track: Track, synced: Bool = true) -> LRCLIBRecord? {
-        let usable = records.filter { record in
-            let text = synced ? record.syncedLyrics : record.plainLyrics
-            guard record.instrumental != true, text?.isEmpty == false,
-                  overlaps(record.trackName, track.title) else { return false }
-            if track.duration > 0, let duration = record.duration {
-                return abs(duration - track.duration) <= 5
-            }
-            return overlaps(record.artistName, track.artist)
+    /// How well a result fits the song; lower is better, nil is a different song. Wrong lyrics are
+    /// worse than none, so the title has to match along with the artist, or, when the artist is
+    /// missing, wrong or in another script, with nearly the exact length.
+    static func rank(title: String, artist: String, duration: TimeInterval?, for track: Track) -> Double? {
+        let gap = duration.flatMap { track.duration > 0 && $0 > 0 ? abs($0 - track.duration) : nil }
+        let sameTitle = base(title) == base(track.title)
+        if overlaps(artist, track.artist) {
+            guard sameTitle || (gap != nil && overlaps(title, track.title)) else { return nil }
+            guard gap ?? 0 <= 5 else { return nil }
+            return (sameTitle ? 0 : 10) + (gap ?? 0)
         }
-        return usable.min { gap($0, track) < gap($1, track) }
+        guard sameTitle, let gap, gap <= 2 else { return nil }
+        return 20 + gap
     }
 
-    private static func gap(_ record: LRCLIBRecord, _ track: Track) -> Double {
-        abs((record.duration ?? track.duration) - track.duration)
+    /// The best result with lyrics, under any reading of the song's name. With `synced` false, it
+    /// looks for plain lyrics instead.
+    static func best(_ records: [LRCLIBRecord], track: Track, synced: Bool = true) -> LRCLIBRecord? {
+        let readings = TitleCleaner.readings(title: track.title, artist: track.artist)
+        let ranked = records.compactMap { record -> (record: LRCLIBRecord, rank: Double)? in
+            let text = synced ? record.syncedLyrics : record.plainLyrics
+            guard record.instrumental != true, text?.isEmpty == false else { return nil }
+            let ranks = readings.compactMap {
+                rank(title: record.trackName, artist: record.artistName, duration: record.duration,
+                     for: Track(title: $0.title, artist: $0.artist, duration: track.duration))
+            }
+            return ranks.min().map { (record, $0) }
+        }
+        return ranked.min { $0.rank < $1.rank }?.record
     }
 }
 
@@ -272,43 +310,67 @@ struct LRCLIB {
 
     init(session: URLSession = .shared) { self.session = session }
 
-    /// Synced lyrics when any version has them, otherwise plain lyrics, otherwise nothing. Throws on
-    /// network failure so a bad connection is never remembered as "no lyrics".
+    /// Synced lyrics when any version has them, otherwise plain lyrics, otherwise nothing. Throws if
+    /// a request failed and the others found nothing, so a bad connection never counts as "no lyrics".
     func lyrics(for track: Track) async throws -> Lyrics {
-        var plain: [String] = []
-        if !track.artist.isEmpty, !track.album.isEmpty, track.duration > 0,
-           let record: LRCLIBRecord = try await get("get", [
-               "track_name": track.title, "artist_name": track.artist,
-               "album_name": track.album, "duration": String(Int(track.duration.rounded())),
-           ]), record.instrumental != true {
-            plain = Lyrics.plainLines(record.plainLyrics)
-            if let synced = record.syncedLyrics, !synced.isEmpty {
-                return Lyrics(synced: LRC.parse(synced), plain: plain)
-            }
+        let readings = TitleCleaner.readings(title: track.title, artist: track.artist)
+        let name = readings[0]
+        async let exact = Result.of { try await exactRecord(track) }
+        async let fielded = Result.of {
+            name.artist.isEmpty ? [] : try await search(["track_name": name.title, "artist_name": name.artist])
         }
+        async let anywhere = Result.of { try await search(["q": "\(name.artist) \(name.title)".trimmingCharacters(in: .whitespaces)]) }
 
-        // Another version of the song may be synced even when the exact one isn't.
-        let cleaned = TitleCleaner.clean(title: track.title, artist: track.artist)
-        let query = cleaned.artist.isEmpty
-            ? ["q": cleaned.title]
-            : ["track_name": cleaned.title, "artist_name": cleaned.artist]
-        let results: [LRCLIBRecord] = try await get("search", query) ?? []
-        var target = track
-        (target.title, target.artist) = cleaned
-        if let best = Matching.best(results, track: target), let synced = best.syncedLyrics {
-            return Lyrics(synced: LRC.parse(synced), plain: Lyrics.plainLines(best.plainLyrics))
+        let first = await [exact, fielded, anywhere]
+        // The exact entry is LRCLIB's own match, so it needs no ranking.
+        if let record = try? first[0].get().first, let synced = record.syncedLyrics, !synced.isEmpty {
+            return Lyrics(synced: LRC.parse(synced), plain: Lyrics.plainLines(record.plainLyrics))
         }
-        if plain.isEmpty {
-            plain = Lyrics.plainLines(Matching.best(results, track: target, synced: false)?.plainLyrics)
+        var results = first
+        var records = first.flatMap { (try? $0.get()) ?? [] }
+        if Matching.best(records, track: track) == nil, !name.artist.isEmpty {
+            // The artist may be tagged wrong, or be in another script on LRCLIB.
+            let title = readings.count > 1 ? "\(readings[1].artist) \(readings[1].title)" : name.title
+            results.append(await Result.of { try await search(["q": title]) })
+            records += (try? results.last?.get()) ?? []
         }
-        return Lyrics(plain: plain)
+        if let best = Matching.best(records, track: track) {
+            return Lyrics(synced: LRC.parse(best.syncedLyrics ?? ""), plain: Lyrics.plainLines(best.plainLyrics))
+        }
+        let plain = (try? first[0].get().first?.plainLyrics) ?? Matching.best(records, track: track, synced: false)?.plainLyrics
+        let lyrics = Lyrics(plain: Lyrics.plainLines(plain))
+        if lyrics.isEmpty { for result in results { _ = try result.get() } }
+        return lyrics
+    }
+
+    /// Everything with lyrics that a search finds, for the user to pick from.
+    func matches(title: String, artist: String) async throws -> [LyricsMatch] {
+        try await search(["q": "\(artist) \(title)".trimmingCharacters(in: .whitespaces)]).compactMap { record in
+            let lyrics = Lyrics(synced: LRC.parse(record.syncedLyrics ?? ""), plain: Lyrics.plainLines(record.plainLyrics))
+            return lyrics.isEmpty ? nil : LyricsMatch(title: record.trackName, artist: record.artistName, duration: record.duration, lyrics: lyrics)
+        }
+    }
+
+    private func search(_ query: [String: String]) async throws -> [LRCLIBRecord] {
+        try await get("search", query) ?? []
+    }
+
+    private func exactRecord(_ track: Track) async throws -> [LRCLIBRecord] {
+        guard !track.artist.isEmpty, !track.album.isEmpty, track.duration > 0 else { return [] }
+        let record: LRCLIBRecord? = try await get("get", [
+            "track_name": track.title, "artist_name": track.artist,
+            "album_name": track.album, "duration": String(Int(track.duration.rounded())),
+        ])
+        return record.map { $0.instrumental == true ? [] : [$0] } ?? []
     }
 
     private func get<T: Decodable>(_ path: String, _ query: [String: String]) async throws -> T? {
         var components = URLComponents(string: "\(Self.base)/\(path)")!
         components.queryItems = query.map(URLQueryItem.init)
+        // URLComponents leaves "+" alone, which servers read as a space.
+        components.percentEncodedQuery = components.percentEncodedQuery?.replacingOccurrences(of: "+", with: "%2B")
         var request = URLRequest(url: components.url!, timeoutInterval: 10)
-        request.setValue("Lyps/0.1", forHTTPHeaderField: "User-Agent")
+        request.setValue("Lyps/\(Updates.currentVersion) (https://github.com/ausdavoud/lyps)", forHTTPHeaderField: "User-Agent")
         let (data, response) = try await session.data(for: request)
         let status = (response as? HTTPURLResponse)?.statusCode ?? 0
         if status == 404 { return nil }
@@ -317,14 +379,21 @@ struct LRCLIB {
     }
 }
 
+extension Result where Failure == Error {
+    static func of(_ body: () async throws -> Success) async -> Result {
+        do { return .success(try await body()) } catch { return .failure(error) }
+    }
+}
+
 // MARK: - Disk cache
 
 struct LyricsCache {
     let directory: URL
 
+    /// The number goes up when matching gets stricter, so songs matched wrongly before are looked up again.
     static let standard = LyricsCache(directory: FileManager.default
         .urls(for: .cachesDirectory, in: .userDomainMask)[0]
-        .appendingPathComponent("Lyps", isDirectory: true))
+        .appendingPathComponent("Lyps/2", isDirectory: true))
 
     /// Lyrics the user timed by hand. Kept out of Caches, which macOS may clear, losing the work.
     static let timedByUser = LyricsCache(directory: FileManager.default

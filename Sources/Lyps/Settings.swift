@@ -24,6 +24,8 @@ final class Settings {
     var showNextLine = bool("showNextLine", true) { didSet { save(showNextLine, "showNextLine") } }
     var spotify = bool("spotify", true) { didSet { save(spotify, "spotify") } }
     var telegram = bool("telegram", true) { didSet { save(telegram, "telegram") } }
+    // Off by default: on, songs LRCLIB doesn't have are looked up on other sites too.
+    var otherSources = bool("otherSources", false) { didSet { save(otherSources, "otherSources") } }
     // Off by default: on, Lyps asks GitHub for the latest version once a day.
     var checkForUpdates = bool("checkForUpdates", false) { didSet { save(checkForUpdates, "checkForUpdates") } }
     var adMute = AdMuteMode(rawValue: store.string(forKey: "adMute") ?? "") ?? .off {
@@ -42,6 +44,15 @@ final class Settings {
     }
     var lyricsLaterShortcut = shortcut("lyricsLaterShortcut", .lyricsLater) {
         didSet { save(try? JSONEncoder().encode(lyricsLaterShortcut), "lyricsLaterShortcut") }
+    }
+
+    /// Shortcuts that couldn't be registered, by the names in `AppDelegate.registerShortcuts`.
+    var shortcutFailures: Set<String> = []
+
+    /// The version whose request for the audio permission macOS has already shown.
+    var audioPermissionVersion: String? {
+        get { Self.store.string(forKey: "audioPermissionVersion") }
+        set { Self.store.set(newValue, forKey: "audioPermissionVersion") }
     }
 
     private static let timingKey = "timingOffsets"

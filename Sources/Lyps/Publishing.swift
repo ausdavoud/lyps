@@ -11,11 +11,12 @@ enum LRCLIBPublisher {
     }
 
     enum Failure: LocalizedError {
-        case missingDetails, rejected(String)
+        case missingDetails, notYours(String), rejected(String)
 
         var errorDescription: String? {
             switch self {
             case .missingDetails: "The player didn't report the song's length, which LRCLIB needs."
+            case .notYours(let source): "These words came from \(source), so they can only be shown on this Mac."
             case .rejected(let reason): "LRCLIB didn't accept the lyrics: \(reason)"
             }
         }
@@ -69,6 +70,7 @@ enum LRCLIBPublisher {
     }
 
     static func publish(_ lyrics: Lyrics, for track: Track, session: URLSession = .shared) async throws {
+        if let source = lyrics.source { throw Failure.notYours(source) }
         guard track.duration > 0, !track.title.isEmpty else { throw Failure.missingDetails }
         let challenge: Challenge = try await send("request-challenge", body: nil, session: session)
         let solved = await Task.detached(priority: .userInitiated) { solve(challenge) }.value

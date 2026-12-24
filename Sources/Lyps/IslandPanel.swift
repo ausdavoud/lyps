@@ -1,5 +1,8 @@
 import AppKit
+import os
 import SwiftUI
+
+private let log = Logger(subsystem: "app.lyps.Lyps", category: "island")
 
 /// Dragging anywhere on the island moves it.
 private final class DraggableHostingView<Content: View>: NSHostingView<Content> {
@@ -24,7 +27,7 @@ final class IslandPanel: NSPanel {
         isMovableByWindowBackground = true
         isReleasedWhenClosed = false
         appearance = NSAppearance(named: .darkAqua)
-        collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary, .ignoresCycle, .stationary]
+        joinEveryDesktop()
         contentView = DraggableHostingView(rootView: IslandView(model: model, settings: model.settings))
 
         placeAtTopCenter()
@@ -36,8 +39,35 @@ final class IslandPanel: NSPanel {
         // A display unplugged under the island would leave it off-screen.
         NotificationCenter.default.addObserver(forName: NSApplication.didChangeScreenParametersNotification,
                                                object: nil, queue: .main) { [weak self] _ in
-            MainActor.assumeIsolated { self?.keepOnScreen() }
+            MainActor.assumeIsolated {
+                self?.keepOnScreen()
+                self?.joinEveryDesktop()
+            }
         }
+        let workspace = NSWorkspace.shared.notificationCenter
+        for name in [NSWorkspace.didWakeNotification, NSWorkspace.screensDidWakeNotification, NSWorkspace.sessionDidBecomeActiveNotification] {
+            workspace.addObserver(forName: name, object: nil, queue: .main) { [weak self] _ in
+                MainActor.assumeIsolated { self?.joinEveryDesktop() }
+            }
+        }
+        workspace.addObserver(forName: NSWorkspace.activeSpaceDidChangeNotification, object: nil, queue: .main) { [weak self] _ in
+            MainActor.assumeIsolated { self?.followToThisDesktop() }
+        }
+    }
+
+    /// Over days of running, macOS can drop the panel from every desktop but one, full-screen apps
+    /// included. AppKit still believes it's on all of them, so showing it again or setting the same
+    /// behavior changes nothing; only clearing the behavior first makes macOS apply it afresh.
+    private func joinEveryDesktop() {
+        collectionBehavior = []
+        collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary, .ignoresCycle, .stationary]
+    }
+
+    private func followToThisDesktop() {
+        guard model.isVisible, !isOnActiveSpace else { return }
+        log.notice("island was missing from this desktop; joining every desktop again")
+        joinEveryDesktop()
+        orderFrontRegardless()
     }
 
     private func keepOnScreen() {
@@ -58,6 +88,7 @@ final class IslandPanel: NSPanel {
 
     private func setShown(_ shown: Bool) {
         if shown {
+            joinEveryDesktop()
             orderFrontRegardless()
         } else {
             // Waits for the fade-out in IslandView to finish.

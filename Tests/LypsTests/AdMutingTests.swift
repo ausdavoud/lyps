@@ -2,99 +2,128 @@ import Foundation
 import Testing
 @testable import Lyps
 
-/// Corner cases found while building ad muting, each from real use on a Mac.
-@Suite struct AdMutingCornerCases {
-    @Test func permissionPromptsOnlyWhenTheUserPicksAMode() {
-        // Picking a mode asks; muting only Spotify also needs the audio permission.
-        #expect(AdMuteMode.prompts(from: .off, to: .app) == (true, true))
-        #expect(AdMuteMode.prompts(from: .off, to: .system) == (true, false))
-        #expect(AdMuteMode.prompts(from: .system, to: .app) == (true, true))
-        // Launching with a mode already chosen, or changing another setting, never asks.
-        #expect(AdMuteMode.prompts(from: .app, to: .app) == (false, false))
-        #expect(AdMuteMode.prompts(from: .system, to: .system) == (false, false))
-        // Turning muting off never asks.
-        #expect(AdMuteMode.prompts(from: .app, to: .off) == (false, false))
+@Suite struct AskingForPermission {
+    @Test func onlyMutingSpotifyNeedsItAndOncePerVersion() {
+        // Each new version is a new app to macOS, which forgets the permission and would ask mid-ad.
+        #expect(AdMuteMode.needsPrompt(mode: .app, askedFor: nil, version: "0.3.0"))
+        #expect(AdMuteMode.needsPrompt(mode: .app, askedFor: "0.2.1", version: "0.3.0"))
+        #expect(!AdMuteMode.needsPrompt(mode: .app, askedFor: "0.3.0", version: "0.3.0"))
+        #expect(!AdMuteMode.needsPrompt(mode: .system, askedFor: nil, version: "0.3.0"))
+        #expect(!AdMuteMode.needsPrompt(mode: .off, askedFor: nil, version: "0.3.0"))
+    }
+}
+
+@Suite struct Announcements {
+    // Keys and values as Spotify 1.3 sends them.
+    @Test func theTrackIDSaysWhetherItIsAnAd() throws {
+        let ad = try #require(SpotifyAnnouncement(["Track ID": "spotify:ad:000000012c603a6600000020316a17a1", "Name": "Carvana", "Player State": "Playing"]))
+        #expect(ad.isAd && ad.isPlaying)
+        let song = try #require(SpotifyAnnouncement(["Track ID": "spotify:track:4Pq0kZ3uOEcJmEFmXxqZXL", "Name": "Bluebird", "Player State": "Paused"]))
+        #expect(!song.isAd && !song.isPlaying && song.title == "Bluebird")
+        // Neither a podcast nor the user's own file is an ad, however few details they have.
+        #expect(SpotifyAnnouncement(["Track ID": "spotify:episode:5x", "Player State": "Playing"])?.isAd == false)
+        #expect(SpotifyAnnouncement(["Track ID": "spotify:local:::track01:30", "Player State": "Playing"])?.isAd == false)
     }
 
-    @Test func muteOnlySpotifyFallsBackToMutingEverything() {
-        final class Calls { var list: [String] = [] }
-        let calls = Calls()
-        let works: (@escaping () -> Void) -> Void = { _ in calls.list.append("spotify") }
-        let refused: (@escaping () -> Void) -> Void = { fallback in calls.list.append("spotify"); fallback() }
+    @Test func stoppingComesWithoutATrack() {
+        #expect(SpotifyAnnouncement(["Player State": "Stopped"]) == nil)
+        #expect(SpotifyAnnouncement(nil) == nil)
+    }
+}
 
-        AdMuteMode.app.mute(spotifyOnly: works, everything: { calls.list.append("all") })
-        #expect(calls.list == ["spotify"])
-
-        calls.list = []
-        AdMuteMode.app.mute(spotifyOnly: refused, everything: { calls.list.append("all") })
-        #expect(calls.list == ["spotify", "all"])
-
-        calls.list = []
-        AdMuteMode.system.mute(spotifyOnly: works, everything: { calls.list.append("all") })
-        #expect(calls.list == ["all"])
-
-        calls.list = []
-        AdMuteMode.off.mute(spotifyOnly: works, everything: { calls.list.append("all") })
-        #expect(calls.list.isEmpty)
+@Suite struct FollowingSpotifyAds {
+    private func says(_ kind: String, _ title: String, _ state: String = "Playing") -> SpotifyAnnouncement? {
+        SpotifyAnnouncement(["Track ID": "spotify:\(kind):x", "Name": title, "Player State": state])
+    }
+    private func song(_ title: String, playing: Bool = true) -> PlaybackState {
+        PlaybackState(["title": title, "album": "Album", "trackNumber": 3, "durationMicros": 200_000_000.0, "playing": playing])
+    }
+    private func ad(_ title: String, playing: Bool = true) -> PlaybackState {
+        PlaybackState(["title": title, "album": "", "trackNumber": 0, "durationMicros": 30_000_000.0, "playing": playing])
     }
 
-    @Test func aRefusalIsRememberedSoLypsStopsAsking() {
-        #expect(SpotifyScript.allowed(answered: true, errorCode: nil, before: false))
-        #expect(!SpotifyScript.allowed(answered: false, errorCode: -1743, before: true))
-        // Spotify being busy or slow isn't a refusal.
-        #expect(SpotifyScript.allowed(answered: false, errorCode: -1712, before: true))
-        #expect(!SpotifyScript.allowed(answered: false, errorCode: nil, before: false))
+    @Test func anAdCountsAtOnceWhileMacOSStillReportsTheSong() {
+        var ads = SpotifyAds()
+        ads.report(song("One"))
+        ads.announce(says("ad", "Carvana"))
+        #expect(ads.adPlaying)
+        ads.report(song("One")) // the last word on the song, arriving late
+        #expect(ads.adPlaying)
+        ads.report(ad("Carvana"))
+        #expect(ads.adPlaying)
+        ads.announce(says("track", "Two"))
+        #expect(!ads.adPlaying)
+        ads.report(ad("Carvana")) // and the same after the ad
+        #expect(!ads.adPlaying)
     }
 
-    // The menu froze when a permission check ran on the main thread. Asking must only queue work.
-    @MainActor @Test func askingSpotifyNeverBlocksTheCaller() {
-        let start = Date()
-        for _ in 0..<50 { SpotifyScript.ask { _ in } }
-        #expect(Date().timeIntervalSince(start) < 0.5)
-    }
-
-    /// Edge cases found by reading the code, each a way the app could break.
-    private func spotify(_ payload: [String: Any]) -> PlaybackState {
-        var state = PlaybackState()
-        state.apply(["type": "data", "diff": false, "payload": ["bundleIdentifier": "com.spotify.client"].merging(payload) { $1 }])
-        return state
-    }
-    private let t0 = Date(timeIntervalSince1970: 3_000_000)
-
-    @Test func spotifysPlaceholderIsCaughtInAnyLanguage() {
-        // Spotify's placeholder has no track number at all; only English says "Advertisement".
-        #expect(AdDetector.isSpotifyAd(spotify(["title": "Spotify – Werbung", "album": "", "durationMicros": 30_060_000.0])))
-        #expect(AdDetector.isSpotifyAd(spotify(["title": "Spotify – Anuncio", "album": "", "durationMicros": 30_060_000.0])))
-        // A song always has an album, track number or not.
-        #expect(!AdDetector.isSpotifyAd(spotify(["title": "Interlude", "album": "Some Album", "durationMicros": 40_000_000.0])))
+    // What the old guess got wrong: an ad that looks like a song, and a song that looks like an ad.
+    @Test func theAnnouncementOverrulesHowItLooks() {
+        var ads = SpotifyAds()
+        ads.announce(says("ad", "Sponsored single"))
+        ads.report(song("Sponsored single"))
+        #expect(ads.adPlaying)
+        ads.announce(says("local", "Voice memo"))
+        ads.report(ad("Voice memo"))
+        #expect(!ads.adPlaying)
     }
 
     @Test func aPausedAdNeedsNoMute() {
-        // Otherwise "Mute all sound" stayed on for as long as Spotify sat paused on an ad.
-        var clock = SpotifyAdClock()
-        let ad: [String: Any] = ["title": "Ad", "album": "", "trackNumber": 0, "durationMicros": 30_000_000.0,
-                                 "elapsedTimeMicros": 5_000_000.0, "timestampEpochMicros": t0.timeIntervalSince1970 * 1_000_000]
-        clock.observe(spotify(ad.merging(["playing": true, "playbackRate": 1.0]) { $1 }), at: t0)
-        #expect(clock.adPlaying(at: t0.addingTimeInterval(1)))
-        clock.observe(spotify(ad.merging(["playing": false]) { $1 }), at: t0.addingTimeInterval(2))
-        #expect(!clock.adPlaying(at: t0.addingTimeInterval(3)))
-        clock.observe(spotify(ad.merging(["playing": true, "playbackRate": 1.0]) { $1 }), at: t0.addingTimeInterval(60))
-        #expect(clock.adPlaying(at: t0.addingTimeInterval(61)))
+        var ads = SpotifyAds()
+        ads.announce(says("ad", "Carvana"))
+        ads.announce(says("ad", "Carvana", "Paused"))
+        #expect(!ads.adPlaying)
+        ads.announce(says("ad", "Carvana"))
+        #expect(ads.adPlaying)
     }
 
-    @Test func spotifyQuittingEndsTheAd() {
-        var clock = SpotifyAdClock()
-        clock.observe(spotify(["title": "Ad", "album": "", "trackNumber": 0, "durationMicros": 30_000_000.0, "playing": true]), at: t0)
-        clock.reset()
-        #expect(!clock.adPlaying(at: t0.addingTimeInterval(1)))
+    @Test func spotifyStoppingOrQuittingEndsTheAd() {
+        var ads = SpotifyAds()
+        ads.announce(says("ad", "Carvana"))
+        ads.announce(nil)
+        #expect(!ads.adPlaying)
     }
 
-    @Test func askingSpotifyNeverOpensItOrWaitsLong() {
-        // Addressing a closed app opens it, so the running check must come first.
-        #expect(SpotifyScript.source.hasPrefix("if application id \"com.spotify.client\" is not running"))
-        #expect(SpotifyScript.source.contains("with timeout of 3 seconds"))
+    @Test func anAdAlreadyPlayingWhenLypsOpensIsCaught() {
+        var ads = SpotifyAds()
+        ads.report(ad("Carvana"))
+        #expect(ads.adPlaying)
+        ads.announce(says("track", "Two"))
+        #expect(!ads.adPlaying)
     }
 
+    @Test func aMissedAnnouncementIsMadeUpForByMacOS() {
+        var ads = SpotifyAds()
+        ads.announce(says("track", "One"))
+        ads.report(song("One"))
+        ads.report(ad("Carvana"))
+        #expect(ads.adPlaying)
+        ads.report(song("Two"))
+        #expect(!ads.adPlaying)
+    }
+
+    @Test func aGapInWhatMacOSReportsDoesNotEndTheAd() {
+        var ads = SpotifyAds()
+        ads.announce(says("ad", "Carvana"))
+        ads.report(ad("Carvana"))
+        ads.report(nil)
+        ads.report(PlaybackState(["playing": true]))
+        #expect(ads.adPlaying)
+    }
+
+    @Test func spotifysPlaceholderIsCaughtInAnyLanguage() {
+        // It has no track number at all, and only English says "Advertisement".
+        for title in ["Spotify – Advertisement", "Spotify – Werbung", "Spotify – Anuncio"] {
+            #expect(SpotifyAds.looksLikeAd(PlaybackState(["title": title, "album": "", "durationMicros": 30_060_000.0])))
+        }
+        #expect(!SpotifyAds.looksLikeAd(PlaybackState(["title": "Interlude", "album": "Some Album", "durationMicros": 40_000_000.0])))
+        // An untagged file of the user's own is longer than any ad.
+        #expect(!SpotifyAds.looksLikeAd(PlaybackState(["title": "track01", "album": "", "durationMicros": 215_000_000.0])))
+        #expect(!SpotifyAds.looksLikeAd(PlaybackState(["title": "track01", "album": "", "durationMicros": 0.0])))
+    }
+}
+
+@Suite struct Muting {
     @Test func systemMuteRemembersEveryDeviceItMuted() {
         // Older versions stored one device; muting follows output changes, so now it's a list.
         #expect(SystemMute.uids(from: "BuiltInSpeakerDevice") == ["BuiltInSpeakerDevice"])
@@ -102,91 +131,81 @@ import Testing
         #expect(SystemMute.uids(from: nil).isEmpty)
     }
 
-    @MainActor @Test func theMuterReportsWhetherItIsMuted() async throws {
-        let muter = AdMuter(settle: 0.05, mute: {}, unmute: {})
-        #expect(!muter.isMuted)
+    @MainActor @Test func mutesAtOnceAndUnmutesOnlyAfterTheAdReallyEnds() async throws {
+        var log: [String] = []
+        let muter = AdMuter(settle: 0.2, mute: { log.append("mute") }, unmute: { log.append("unmute") })
         muter.update(adPlaying: true)
-        #expect(muter.isMuted)
+        muter.update(adPlaying: true)
+        #expect(log == ["mute"])
+        // The recorded glitch: the next song appears for a moment mid-ad.
         muter.update(adPlaying: false)
-        #expect(muter.isMuted) // still muted until the ad has really ended
-        try await Task.sleep(for: .milliseconds(150))
+        #expect(muter.isMuted)
+        try await Task.sleep(for: .milliseconds(50))
+        muter.update(adPlaying: true)
+        try await Task.sleep(for: .milliseconds(300))
+        #expect(log == ["mute"])
+        muter.update(adPlaying: false)
+        try await Task.sleep(for: .milliseconds(300))
+        #expect(log == ["mute", "unmute"])
         #expect(!muter.isMuted)
     }
 
-    @Test func adLengthLimitKeepsLongUntaggedTracksPlaying() {
-        func spotify(duration: Double) -> PlaybackState {
-            var state = PlaybackState()
-            state.apply(["type": "data", "diff": false, "payload": [
-                "bundleIdentifier": "com.spotify.client", "title": "x", "album": "", "trackNumber": 0,
-                "durationMicros": duration * 1_000_000,
-            ] as [String: Any]])
-            return state
-        }
-        #expect(AdDetector.isSpotifyAd(spotify(duration: 65)))
-        #expect(!AdDetector.isSpotifyAd(spotify(duration: 66)))
-        #expect(!AdDetector.isSpotifyAd(spotify(duration: 0)))
+    @MainActor @Test func releaseUnmutesImmediately() {
+        var log: [String] = []
+        let muter = AdMuter(mute: { log.append("mute") }, unmute: { log.append("unmute") })
+        muter.release()
+        #expect(log.isEmpty)
+        muter.update(adPlaying: true)
+        muter.release()
+        #expect(log == ["mute", "unmute"])
     }
 }
 
 /// Replays a real Spotify Free session recorded on a Mac, with song names replaced: 9 ads (video,
 /// audio-only and Spotify's own "Advertisement" labels), about 80 songs, a mid-ad glitch, back-to-back
-/// ads, a stale ad position, and Telegram taking over Now Playing in the middle of an ad.
+/// ads, and Telegram taking over Now Playing in the middle of an ad.
 @Suite struct RecordedSpotifySession {
     private struct Event {
-        let time: Date
-        let message: [String: Any]
+        let time: Double
+        let state: PlaybackState
         let isAd: Bool?
-        var payload: [String: Any] { message["payload"] as? [String: Any] ?? [:] }
     }
 
+    /// The recording holds only what changed since the line before; this puts each state back together.
     private func events() throws -> [Event] {
         let url = try #require(Bundle.module.url(forResource: "spotify-session", withExtension: "jsonl", subdirectory: "Fixtures"))
+        var fields: [String: Any] = [:]
         return try String(contentsOf: url, encoding: .utf8).split(separator: "\n").map { line in
             let json = try #require(try JSONSerialization.jsonObject(with: Data(line.utf8)) as? [String: Any])
-            return Event(time: Date(timeIntervalSince1970: json["t"] as? Double ?? 0),
-                         message: ["type": "data", "diff": !(json["full"] as? Bool ?? true), "payload": json["payload"] ?? [:]],
-                         isAd: json["ad"] as? Bool)
+            let changed = json["payload"] as? [String: Any] ?? [:]
+            fields = json["full"] as? Bool == false ? fields.merging(changed) { $1 }.filter { !($0.value is NSNull) } : changed
+            return Event(time: json["t"] as? Double ?? 0, state: PlaybackState(fields), isAd: json["ad"] as? Bool)
         }
     }
 
-    @Test func everyAdIsCaughtAndNoSongIs() throws {
-        var state = PlaybackState()
-        var ads = 0, songs = 0
-        for event in try events() {
-            state.apply(event.message)
+    @Test func everyAdLooksLikeOneAndNoSongDoes() throws {
+        let labelled = try events().filter { $0.isAd != nil }
+        for event in labelled {
+            #expect(SpotifyAds.looksLikeAd(event.state) == event.isAd, "\(event.state.title) at \(event.time)s")
+        }
+        #expect(labelled.count { $0.isAd == true } == 14)
+        #expect(labelled.count { $0.isAd == false } == 83)
+    }
+
+    @Test(arguments: [true, false])
+    func everyAdIsMutedAndEverySongIsNot(withAnnouncements: Bool) throws {
+        var ads = SpotifyAds()
+        var lastTitle = ""
+        for event in try events() where Source(bundleID: event.state.bundleID) == .spotify {
+            if withAnnouncements, let isAd = event.isAd, event.state.title != lastTitle {
+                lastTitle = event.state.title
+                ads.announce(SpotifyAnnouncement(["Track ID": isAd ? "spotify:ad:x" : "spotify:track:x", "Name": lastTitle,
+                                                  "Player State": event.state.isPlaying ? "Playing" : "Paused"]))
+            }
+            ads.report(event.state)
             guard let isAd = event.isAd else { continue }
-            #expect(AdDetector.isSpotifyAd(state) == isAd, "\(state.title) at \(event.time.timeIntervalSince1970)s")
-            if isAd { ads += 1 } else { songs += 1 }
+            #expect(ads.isAd == isAd, "\(event.state.title) at \(event.time)s")
+            #expect(ads.adPlaying == (isAd && event.state.isPlaying), "\(event.state.title) at \(event.time)s")
         }
-        #expect(ads == 14)
-        #expect(songs == 83)
-    }
-
-    @Test func spotifyStaysMutedForEveryAdAndUnmutesForEverySong() throws {
-        var state = PlaybackState()
-        var clock = SpotifyAdClock()
-        for event in try events() {
-            state.apply(event.message)
-            clock.observe(state, at: event.time)
-            guard let isAd = event.isAd else { continue }
-            #expect(clock.adPlaying(at: event.time) == isAd, "\(state.title) at \(event.time.timeIntervalSince1970)s")
-        }
-    }
-
-    @Test func telegramTakingOverMidAdKeepsSpotifyMuted() throws {
-        let all = try events()
-        let lastAd = try #require(all.last { $0.isAd == true })
-        let telegram = try #require(all.first {
-            $0.time > lastAd.time && ($0.payload["bundleIdentifier"] as? String) == "com.tdesktop.Telegram"
-        })
-        var state = PlaybackState()
-        var clock = SpotifyAdClock()
-        for event in all where event.time <= telegram.time {
-            state.apply(event.message)
-            clock.observe(state, at: event.time)
-        }
-        // The 19-second ad started at lastAd; Telegram arrived 5 seconds in and must not end it.
-        #expect(clock.adPlaying(at: telegram.time.addingTimeInterval(2)))
-        #expect(!clock.adPlaying(at: lastAd.time.addingTimeInterval(25)))
     }
 }
