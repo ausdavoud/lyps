@@ -1,64 +1,60 @@
 <p align="center">
-  <img src="docs/icon.png" width="160" alt="Lyps app icon: a glass pill holding a bright line and a fainter line">
+  <img src="docs/icon.png" width="128" alt="Lyps app icon: a glass pill holding a bright line and a fainter line">
 </p>
 
 <h1 align="center">Lyps</h1>
 
 <p align="center">
-  Synced lyrics in a small Liquid Glass island, floating above whatever you're doing.
+  Live lyrics for Spotify and Telegram, in a small glass island on your Mac.
 </p>
 
 <p align="center">
-  <a href="https://github.com/ausdavoud/lyps/releases/latest"><img src="https://img.shields.io/github/v/release/ausdavoud/lyps?label=download&color=7c4dff" alt="Download the latest release"></a>
-  <img src="https://img.shields.io/badge/macOS-26%2B-black" alt="macOS 26 or later">
-  <img src="https://img.shields.io/badge/license-MIT-blue" alt="MIT license">
+  <a href="https://github.com/ausdavoud/lyps/releases/latest"><img src="https://img.shields.io/github/v/release/ausdavoud/lyps?style=for-the-badge&label=Download&color=d92b2b" alt="Download the latest release"></a>
+  <img src="https://img.shields.io/badge/macOS-26%2B-3a3a3c?style=for-the-badge" alt="macOS 26 or later">
+  <img src="https://img.shields.io/badge/license-MIT-3a3a3c?style=for-the-badge" alt="MIT license">
 </p>
 
 <p align="center">
-  <img src="docs/screenshots/macbook-dusk.png" alt="A MacBook showing the Lyps island just below the menu bar, with artwork, the current lyric line and a dimmer next line">
+  <img src="docs/screenshots/hero.webp" alt="A MacBook with a dark red wallpaper. Under the menu bar, the Lyps island shows Bob Dylan's album cover, the line being sung and the next line">
 </p>
 
-Play a song in Spotify or Telegram and Lyps shows the current line, with the next one beneath it. It never takes focus from the app you're using, and it gets out of the way when the music stops.
+Play a song, and Lyps shows the line being sung with the next one beneath it. It stays above your windows on every desktop, full-screen apps included, and never takes focus from what you're doing. When the music stops, it goes away.
 
 <table>
   <tr>
-    <td><img src="docs/screenshots/daylight.png" alt="The island staying readable on a bright pastel wallpaper"></td>
-    <td><img src="docs/screenshots/forest.png" alt="A Persian lyric aligned to the right in the island"></td>
+    <td width="50%"><img src="docs/screenshots/pet-sounds.webp" alt="The island over a photo of green hills, with the cover of Pet Sounds"></td>
+    <td width="50%"><img src="docs/screenshots/persian.webp" alt="The island over a colorful wallpaper, with a Persian song aligned to the right"></td>
   </tr>
   <tr>
-    <td align="center">Readable on bright wallpapers</td>
-    <td align="center">Right-to-left lyrics</td>
+    <td align="center">Real Liquid Glass, tinted by the album cover</td>
+    <td align="center">Persian, Arabic and Hebrew read from the right</td>
   </tr>
 </table>
 
-<details>
-  <summary>More screenshots</summary>
-  <br>
-  <img src="docs/screenshots/macbook-daylight.png" alt="A MacBook with a bright pastel wallpaper and the Lyps island under the menu bar">
-  <img src="docs/screenshots/macbook-forest.png" alt="A MacBook with a green wallpaper and the Lyps island showing a Persian lyric aligned to the right">
-  <img src="docs/screenshots/dusk.png" alt="Close-up of the Lyps island over a colorful wallpaper">
-</details>
-
-<sub>Real captures of the app running on an M1 MacBook. The wallpapers and menu bar are generated to keep the desktop private, and the lyrics are placeholder lines written for these screenshots.</sub>
-
-## Features
-
-- **Real Liquid Glass.** Uses Apple's native `glassEffect`, lightly tinted with the song's artwork.
-- **Synced line by line.** Each line slides up into place as it's sung.
-- **Spotify and Telegram.** Both are on by default, and each can be turned off.
-- **Fix the timing yourself.** Lyrics running early or late? Nudge them, and Lyps remembers that for the song.
-- **Everything is switchable.** Always-on-top, auto-show, artwork, next line, each source and every shortcut.
-- **Small and quiet.** A menu bar app with no Dock icon. It wakes only when the next line is due instead of polling.
-- **Right-to-left aware.** Persian, Arabic and Hebrew lines align to the right.
-- **On every desktop.** The island follows you between desktops and over full-screen apps.
-- **Mutes Spotify ads.** Optional: silence everything, or only Spotify, while an ad plays. Sound comes back when the ad ends.
-- **A window for the whole song.** Click the island to read along. If the lyrics are missing or wrong, press Find Lyrics to pick others, from LRCLIB or other sites.
-- **Your own lyrics.** Edit, type or paste lyrics, and time them by tapping Space along with the song. Your version stays on this Mac, and you can publish it to LRCLIB to share it.
-- **Check for updates.** From the menu anytime, or automatically once a day if you turn it on.
+## The whole song, one click away
 
 <p align="center">
-  <img src="docs/screenshots/lyrics.png" width="420" alt="The Lyrics window: the whole song over its artwork's colors, with the line being sung highlighted and buttons to find, edit and time lyrics">
+  <img src="docs/screenshots/lyrics-window.webp" width="800" alt="The Lyrics window in the colors of the Pet Sounds cover, with the line being sung highlighted and buttons to find, edit and time lyrics">
 </p>
+
+Click the island to read along. If something's missing or off, fix it right there:
+
+- **Find lyrics.** Pick another version from LRCLIB, NetEase or lyrics.ovh, or search the web and paste.
+- **Write your own.** Edit any line, or type the whole song.
+- **Time them by tapping.** Press Space as each line begins.
+- **Nudge the timing.** Lyrics early or late? Lyps remembers the fix for that song.
+- **Share them.** Publish your version to LRCLIB, so others get it too.
+
+## Made to stay out of the way
+
+<p align="center">
+  <img src="docs/screenshots/settings.webp" width="800" alt="The Lyrics tab of the Settings window, with switches for Spotify, Telegram, artwork, the next line and searching other sites">
+</p>
+
+- **Mutes Spotify ads**, if you want it to. [Only Spotify, or everything](#muting-spotify-ads).
+- **Quiet.** It lives in the menu bar with no Dock icon, and wakes only when the next line is due.
+- **Yours to set up.** Each source, the artwork, the next line and every shortcut can be changed or turned off.
+- **Private.** No account and no analytics. [See what it sends](#privacy).
 
 ## Download
 
@@ -75,35 +71,7 @@ Look for the music note icon in your menu bar, then play a song. You won't be as
 
 To check your download first, compare `shasum -a 256 Lyps-*.dmg` with the checksum on the release page. If you'd rather not bypass the warning at all, [build it yourself](#build-from-source).
 
-## Settings and privacy
-
-**Lyps asks for no special permissions** unless you turn on ad muting. You won't need to allow it under Accessibility, Input Monitoring, Screen Recording or Microphone, and it can't read your screen or your keystrokes. Its shortcuts use a system API that only reports the key combinations it registered. After a Telegram voice message, it checks whether Telegram is producing sound, which tells it nothing about what the sound is.
-
-**What leaves your Mac:**
-
-- The title, artist, album and duration of playing songs go to [LRCLIB](https://lrclib.net) to find lyrics.
-- When you press Find Lyrics, the title and artist also go to NetEase Cloud Music and [lyrics.ovh](https://lyrics.ovh). In **Settings → Lyrics** you can let Lyps ask them by itself whenever LRCLIB has nothing; that's off by default.
-- If you turn on automatic update checks, Lyps asks GitHub once a day for the latest version.
-- Lyrics are published to LRCLIB only when you click Publish and confirm. What you publish is public.
-
-There's no account and no analytics.
-
-**What stays on your Mac:** lyrics from LRCLIB are cached in `~/Library/Caches/Lyps`; your own versions are kept in `~/Library/Application Support/Lyps/Timed`, where macOS won't clear them; and your settings and timing nudges are saved in your preferences.
-
-**Lyrics from other sites** belong to their publishers. Lyps shows them until you quit, and never saves or publishes them. If you edit or paste some, your version is kept on this Mac, but can't be published either.
-
-| Source | Default | What to know |
-|---|---|---|
-| Spotify | On | |
-| Telegram | On | Voice messages are never looked up. Telegram reports them with the date as the title and the sender as the artist, so Lyps skips anything shaped like that. A song with both words and a clock time in its title, like "11:11 (Acoustic)", gets no lyrics as a result. |
-
-You can turn each source off in Settings. Turning Lyps off stops it reading Now Playing and sending anything.
-
-<p align="center">
-  <img src="docs/screenshots/settings.png" width="420" alt="The Lyrics tab of the Lyps settings window, with switches for Spotify, Telegram, artwork, the next line and searching other sites">
-</p>
-
-### Muting Spotify ads
+## Muting Spotify ads
 
 Off by default. Turn it on in **Settings → Ads**:
 
@@ -116,6 +84,25 @@ Off by default. Turn it on in **Settings → Ads**:
 - **System Audio Recording** is how macOS lets an app silence another app. Lyps receives Spotify's sound during the ad and discards it; nothing is saved, analyzed or sent anywhere. macOS asks again after each Lyps update, because the app isn't signed with a paid Apple account.
 - Without that permission, ads mute all sound instead.
 - Pausing an ad unmutes until it plays again. Switching outputs mid-ad, like plugging in headphones, moves the mute along. If Lyps quits in the middle of an ad, your sound is restored the next time it opens.
+
+## Privacy
+
+**What leaves your Mac:**
+
+| What | Where | When |
+|---|---|---|
+| Title, artist, album and length | [LRCLIB](https://lrclib.net) | A song plays |
+| Title and artist | NetEase Cloud Music and [lyrics.ovh](https://lyrics.ovh) | You press Find Lyrics, or LRCLIB has nothing and you turned on **Search other sites** (off by default) |
+| A check for the latest version | GitHub | You ask, or once a day if you turn that on |
+| Your version of a song's lyrics | LRCLIB, where it's public | You click Publish and confirm |
+
+**What stays on your Mac:** lyrics from LRCLIB are cached in `~/Library/Caches/Lyps`. Your own versions are kept in `~/Library/Application Support/Lyps/Timed`, where macOS won't clear them. Your settings and timing nudges are in your preferences.
+
+**Permissions:** none, unless you choose to mute only Spotify. Lyps can't read your screen or your keystrokes; its shortcuts use a system API that only reports the key combinations it registered.
+
+**Telegram voice messages** are never looked up. Telegram reports them with the date as the title and the sender as the artist, so Lyps skips anything shaped like that. A song with both words and a clock time in its title, like "11:11 (Acoustic)", gets no lyrics as a result. After a voice message, Lyps checks whether Telegram is producing sound, which tells it nothing about what the sound is.
+
+**Lyrics from other sites** belong to their publishers. Lyps shows them until you quit, and never saves or publishes them. If you edit or paste some, your version is kept on this Mac, but can't be published either.
 
 ## Shortcuts
 
@@ -189,6 +176,7 @@ swift build && LYPS_BRIDGE="python3 scripts/fake-bridge.py" "$(swift build --sho
 - Created by [Davoud Nosrati](https://github.com/ausdavoud), built with [Claude](https://claude.com/claude-code) as a contributor.
 - [LRCLIB](https://lrclib.net) for the lyrics, and [mediaremote-adapter](https://github.com/ungive/mediaremote-adapter), which found the way in through the system's `perl` that Lyps's bridge builds on.
 - The island's look was inspired by [Ava](https://github.com/yappologistic/Ava). No code or assets were used.
+- **Pictures:** real captures of the app, with a drawn MacBook and menu bar. The wallpapers belong to their makers. The covers of [Bob Dylan](https://commons.wikimedia.org/wiki/File:Bob_Dylan_-_Bob_Dylan.gif), [Pet Sounds](https://commons.wikimedia.org/wiki/File:Pet_Sounds_(color_corrected).jpg) and [Molla Mamad Jan](https://commons.wikimedia.org/wiki/File:Molla_Mamad_Jan_vinyl_front_cover.jpg) come from Wikimedia Commons, which lists them as public domain. The songs are traditional, and their words were put in for the pictures, not taken from LRCLIB.
 
 ## License
 
